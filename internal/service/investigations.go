@@ -933,6 +933,9 @@ func (s *InvestigationsService) RankCandidates(ctx context.Context, payload *inv
 	wrapper := inv.PostgrestRequest != nil
 	var scored []queryrunner.ScoredCandidate
 	skippedCandidates := 0
+	// An index for a function-wrapped predicate only helps after the wrap is
+	// rewritten away (NeedsPredicateRewrite), so it is projected on that rewrite.
+	wrapRewriteSQL := ""
 	for _, rewrite := range queryrunner.SuggestRewritesForInvestigationWithTypes(ctx, inv.SQL, findings, wrapper, s.columnTypeResolverFor(inv.ConnectionID)) {
 		rewriteSQL, sqlErr := planSQL(rewrite.SQL, inv.Binds)
 		if sqlErr != nil {
@@ -960,10 +963,20 @@ func (s *InvestigationsService) RankCandidates(ctx context.Context, payload *inv
 			}
 		}
 		scored = append(scored, queryrunner.ScoreSQLRewrite(rewrite, baselineMetrics, afterMetrics, improved))
+		if rewrite.Category == "function_wrap" && wrapRewriteSQL == "" {
+			wrapRewriteSQL = rewriteSQL
+		}
 	}
 	for _, idxCand := range queryrunner.CollectIndexDDLCandidates(findings) {
-		proj := s.queriesSvc.ProjectIndexCost(ctx, &inv.ConnectionID, baseSQL, idxCand.DDL, baselineMetrics.TotalCost)
+		projectSQL := baseSQL
+		if idxCand.NeedsPredicateRewrite && wrapRewriteSQL != "" {
+			projectSQL = wrapRewriteSQL
+		}
+		proj := s.queriesSvc.ProjectIndexCost(ctx, &inv.ConnectionID, projectSQL, idxCand.DDL, baselineMetrics.TotalCost)
 		sc := queryrunner.ScoreIndexProjection(idxCand, proj)
+		if projectSQL != baseSQL {
+			sc.Rationale += " Projected cost assumes the function-wrap rewrite above is applied."
+		}
 		if wrapper && sc.NeedsPredicateRewrite {
 			sc.Rationale += " " + postgrestIndexNeedsRewriteNote
 		}

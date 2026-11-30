@@ -7,7 +7,12 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/pgquerynarrative/pgquerynarrative/api/gen/investigations"
+	"github.com/pgquerynarrative/pgquerynarrative/internal/auth"
+	"github.com/pgquerynarrative/pgquerynarrative/internal/config"
+	"github.com/pgquerynarrative/pgquerynarrative/internal/db"
 	"github.com/pgquerynarrative/pgquerynarrative/internal/queryrunner"
+	"github.com/pgquerynarrative/pgquerynarrative/internal/service"
 	"github.com/pgquerynarrative/pgquerynarrative/test/helpers"
 )
 
@@ -219,5 +224,72 @@ func TestHypopgProjectionNeverLeavesSessionStateOnSharedConnection(t *testing.T)
 	}
 	if claims != nil {
 		t.Fatalf("hypopg projection left session state on the pooled connection: request.jwt.claims=%q", *claims)
+	}
+}
+
+// An index proposed for a function-wrapped predicate only helps once the
+// predicate is rewritten onto the bare column (NeedsPredicateRewrite). Its
+// hypopg projection must therefore plan the system's own rewrite, not the
+// original query the index can never serve — otherwise the ranked list shows
+// the index as worthless (projected cost == baseline).
+func TestRankCandidatesProjectsWrapIndexOnRewrite(t *testing.T) {
+	ctx := context.Background()
+	container := helpers.RunPostgresHypopgContainer(t, ctx)
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	connStr, err := container.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReady(t, ctx, connStr)
+	helpers.RunMigrations(t, connStr)
+	pool, err := pgxpool.New(ctx, connStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if _, err := pool.Exec(ctx, `
+		CREATE SCHEMA shop;
+		CREATE TABLE shop.orders (id bigserial PRIMARY KEY, customer_id int NOT NULL,
+			created_at timestamptz NOT NULL, status text NOT NULL, total numeric(12,2) NOT NULL);
+		INSERT INTO shop.orders (customer_id, created_at, status, total)
+		SELECT g % 5000, timestamptz '2025-01-01' + g * interval '90 seconds',
+		       (ARRAY['paid','shipped','refunded','pending'])[1 + g % 4], (g % 500)::numeric
+		FROM generate_series(1, 300000) g;
+		ANALYZE shop.orders;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	runner := queryrunner.NewRunner(pool, queryrunner.NewValidator([]string{"shop"}, 10000), 1000, 30*time.Second)
+	appDB := db.NewOrgScoped(pool)
+	queriesSvc := service.NewQueriesService(pool, appDB, runner, config.MetricsConfig{})
+	invSvc := service.NewInvestigationsService(appDB, queriesSvc, service.NewReportsService(pool, appDB, runner, noopLLM{}, config.MetricsConfig{}))
+	reqCtx := auth.WithPrincipal(ctx, auth.Principal{UserID: "wrap-index", OrgID: auth.DefaultOrganizationID, Role: auth.RoleAdmin})
+
+	inv, err := invSvc.Create(reqCtx, &investigations.CreateInvestigationPayload{
+		Title: "daily paid orders",
+		SQL:   `SELECT id, customer_id, total FROM shop.orders WHERE date_trunc('day', created_at) = '2025-06-15' AND status = 'paid'`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranked, err := invSvc.RankCandidates(reqCtx, &investigations.RankCandidatesPayload{ID: inv.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := *ranked.Baseline.TotalCost
+	var rewriteCost, indexCost float64
+	for _, c := range ranked.Candidates {
+		switch {
+		case c.Kind == "sql_rewrite" && c.TotalCost != nil:
+			rewriteCost = *c.TotalCost
+		case c.Kind == "index_ddl" && c.ProjectionMethod != nil && *c.ProjectionMethod == "hypopg" && c.TotalCost != nil:
+			indexCost = *c.TotalCost
+		}
+	}
+	if rewriteCost == 0 || indexCost == 0 {
+		t.Fatalf("expected a rewrite and a hypopg index projection, got %+v", ranked.Candidates)
+	}
+	if indexCost >= rewriteCost || indexCost >= baseline/2 {
+		t.Fatalf("index projected on the wrong query: baseline=%.2f rewrite=%.2f index=%.2f", baseline, rewriteCost, indexCost)
 	}
 }
