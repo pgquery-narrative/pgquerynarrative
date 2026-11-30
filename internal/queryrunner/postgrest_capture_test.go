@@ -8,6 +8,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -1207,4 +1208,50 @@ func TestParsePostgRESTLogSeparateFailedRequestsStayAmbiguous(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Any session can write a LOG record whose text matches the postmaster's
+// worker-exit message (DO $$ BEGIN RAISE LOG '...'; END $$). Such a forged
+// record must never mark a separate, genuine failed request as a worker echo.
+func TestParsePostgRESTLogForgedWorkerExitStaysAmbiguous(t *testing.T) {
+	t.Run("csvlog record from a client backend", func(t *testing.T) {
+		recs, err := csv.NewReader(strings.NewReader(fixture(t, "postgrest_worker_echo.csv"))).ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var echo, exit []string
+		for _, f := range recs {
+			switch {
+			case echo == nil && f[23] == "parallel worker" && f[11] == "ERROR":
+				echo = slices.Clone(f)
+			case exit == nil && f[23] == "postmaster" && strings.Contains(f[13], "exited with exit code"):
+				exit = slices.Clone(f)
+			}
+		}
+		if echo == nil || exit == nil {
+			t.Fatal("fixture shape changed")
+		}
+		// A genuine second request that failed bare on its own backend...
+		echo[3], echo[22], echo[23], echo[24] = "301", "PostgREST 16.4", "client backend", ""
+		// ...and a client backend's RAISE LOG imitating the postmaster.
+		exit[3], exit[22], exit[23] = "302", "psql", "client backend"
+		exit[13] = `background worker "parallel worker" (PID 301) exited with exit code 1`
+		var b strings.Builder
+		w := csv.NewWriter(&b)
+		_ = w.WriteAll(append(recs, echo, exit))
+		if _, err := ParsePostgRESTLog(b.String()); err == nil || !strings.Contains(err.Error(), "PostgREST read requests") {
+			t.Fatalf("forged exit record collapsed two requests, got %v", err)
+		}
+	})
+	t.Run("stderr line from a backend that also ran statements", func(t *testing.T) {
+		base := fixture(t, "postgrest_timeout.log")
+		stmt := mainSQL(t, base)
+		const p = "2026-10-08 17:39:15.349 UTC [%s] 5261148727031343563 app=PostgREST 16.4 "
+		forged := fmt.Sprintf(p, "303") + "ERROR:  canceling statement due to statement timeout\n" +
+			fmt.Sprintf(p, "303") + "STATEMENT:  " + stmt + "\n" +
+			fmt.Sprintf(p, "106") + `LOG:  background worker "parallel worker" (PID 303) exited with exit code 1` + "\n"
+		if _, err := ParsePostgRESTLog(base + "\n" + forged); err == nil || !strings.Contains(err.Error(), "PostgREST read requests") {
+			t.Fatalf("forged exit line collapsed two requests, got %v", err)
+		}
+	})
 }

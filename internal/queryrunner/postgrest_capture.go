@@ -128,8 +128,9 @@ type logStatement struct {
 
 type logRecord struct {
 	pid, queryID, severity, msg string
-	// worker is true when csvlog/jsonlog's backend_type names a parallel worker.
-	worker bool
+	// backend is csvlog/jsonlog's backend_type ("" for stderr, which cannot
+	// prove it: %b and the client-set %a are indistinguishable there).
+	backend string
 }
 
 // ParsePostgRESTLog extracts the single PostgREST read request in a PostgreSQL
@@ -307,7 +308,7 @@ func readJSONLog(log string) ([]logRecord, error) {
 		if err := dec.Decode(&e); err != nil || e.PID == "" || e.Severity == "" {
 			return nil, fmt.Errorf("unsupported jsonlog line; include complete one-object-per-line jsonlog records")
 		}
-		recs = append(recs, structuredRecords(e.PID.String(), e.QueryID.String(), e.Severity, e.Message, e.Detail, e.Context, e.Statement, e.Backend == "parallel worker")...)
+		recs = append(recs, structuredRecords(e.PID.String(), e.QueryID.String(), e.Severity, e.Message, e.Detail, e.Context, e.Statement, e.Backend)...)
 	}
 	return recs, nil
 }
@@ -331,19 +332,22 @@ func readCSVLog(log string) ([]logRecord, error) {
 		if len(f) >= 26 {
 			qid = f[25]
 		}
-		worker := len(f) >= 24 && f[23] == "parallel worker"
-		recs = append(recs, structuredRecords(f[3], qid, f[11], f[13], f[14], f[18], f[19], worker)...)
+		var backend string
+		if len(f) >= 24 {
+			backend = f[23]
+		}
+		recs = append(recs, structuredRecords(f[3], qid, f[11], f[13], f[14], f[18], f[19], backend)...)
 	}
 }
 
-func structuredRecords(pid, qid, severity, msg, detail, context, statement string, worker bool) []logRecord {
+func structuredRecords(pid, qid, severity, msg, detail, context, statement, backend string) []logRecord {
 	if qid == "0" {
 		qid = ""
 	}
-	out := []logRecord{{pid: pid, queryID: qid, severity: severity, msg: msg, worker: worker}}
+	out := []logRecord{{pid: pid, queryID: qid, severity: severity, msg: msg, backend: backend}}
 	for _, part := range [][2]string{{"DETAIL", detail}, {"CONTEXT", context}, {"STATEMENT", statement}} {
 		if part[1] != "" {
-			out = append(out, logRecord{pid: pid, queryID: qid, severity: part[0], msg: part[1], worker: worker})
+			out = append(out, logRecord{pid: pid, queryID: qid, severity: part[0], msg: part[1], backend: backend})
 		}
 	}
 	return out
@@ -982,17 +986,29 @@ func ServerTimingDuration(header, metric string) (float64, bool) {
 }
 
 // parallelWorkerPIDs returns the backends the excerpt itself proves are
-// parallel workers: a record whose backend_type says so (csvlog/jsonlog),
-// or a postmaster line reporting that worker's exit.
+// parallel workers: a record whose backend_type says so (csvlog/jsonlog), or
+// a worker-exit record that provably came from the postmaster. Any session
+// can RAISE LOG the same text, so csvlog/jsonlog require backend_type
+// "postmaster"; stderr cannot show the origin, so there the exit record's PID
+// must have logged nothing but worker-exit records (a session that raises it
+// also logs its own statement or CONTEXT under default settings).
 func parallelWorkerPIDs(recs []logRecord) map[string]bool {
+	isExit := func(r logRecord) bool { return r.severity == "LOG" && workerExitRe.MatchString(r.msg) }
+	exitOnly := map[string]bool{}
+	for _, r := range recs {
+		if v, seen := exitOnly[r.pid]; !seen || v {
+			exitOnly[r.pid] = isExit(r)
+		}
+	}
 	out := map[string]bool{}
 	for _, r := range recs {
-		if r.worker {
+		if r.backend == "parallel worker" {
 			out[r.pid] = true
 		}
-		if m := workerExitRe.FindStringSubmatch(r.msg); m != nil && r.severity == "LOG" {
-			out[m[1]] = true
+		if !isExit(r) || (r.backend != "postmaster" && (r.backend != "" || !exitOnly[r.pid])) {
+			continue
 		}
+		out[workerExitRe.FindStringSubmatch(r.msg)[1]] = true
 	}
 	return out
 }
