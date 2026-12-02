@@ -933,9 +933,9 @@ func (s *InvestigationsService) RankCandidates(ctx context.Context, payload *inv
 	wrapper := inv.PostgrestRequest != nil
 	var scored []queryrunner.ScoredCandidate
 	skippedCandidates := 0
-	// An index for a function-wrapped predicate only helps after the wrap is
-	// rewritten away (NeedsPredicateRewrite), so it is projected on that rewrite.
-	wrapRewriteSQL := ""
+	// Explained rewrites, so an index the original query cannot use can be
+	// measured on the rewrite that makes it usable (see attributeIndexProjection).
+	var explainedRewrites []explainedRewrite
 	for _, rewrite := range queryrunner.SuggestRewritesForInvestigationWithTypes(ctx, inv.SQL, findings, wrapper, s.columnTypeResolverFor(inv.ConnectionID)) {
 		rewriteSQL, sqlErr := planSQL(rewrite.SQL, inv.Binds)
 		if sqlErr != nil {
@@ -963,20 +963,10 @@ func (s *InvestigationsService) RankCandidates(ctx context.Context, payload *inv
 			}
 		}
 		scored = append(scored, queryrunner.ScoreSQLRewrite(rewrite, baselineMetrics, afterMetrics, improved))
-		if rewrite.Category == "function_wrap" && wrapRewriteSQL == "" {
-			wrapRewriteSQL = rewriteSQL
-		}
+		explainedRewrites = append(explainedRewrites, explainedRewrite{sql: rewriteSQL, category: rewrite.Category, cost: afterMetrics.TotalCost})
 	}
 	for _, idxCand := range queryrunner.CollectIndexDDLCandidates(findings) {
-		projectSQL := baseSQL
-		if idxCand.NeedsPredicateRewrite && wrapRewriteSQL != "" {
-			projectSQL = wrapRewriteSQL
-		}
-		proj := s.queriesSvc.ProjectIndexCost(ctx, &inv.ConnectionID, projectSQL, idxCand.DDL, baselineMetrics.TotalCost)
-		sc := queryrunner.ScoreIndexProjection(idxCand, proj)
-		if projectSQL != baseSQL {
-			sc.Rationale += " Projected cost assumes the function-wrap rewrite above is applied."
-		}
+		sc := s.attributeIndexProjection(ctx, inv.ConnectionID, baseSQL, baselineMetrics.TotalCost, idxCand, explainedRewrites)
 		if wrapper && sc.NeedsPredicateRewrite {
 			sc.Rationale += " " + postgrestIndexNeedsRewriteNote
 		}
@@ -1005,6 +995,57 @@ func (s *InvestigationsService) RankCandidates(ctx context.Context, payload *inv
 		out.Candidates = append(out.Candidates, scoredCandidateToAPI(c))
 	}
 	return out, nil
+}
+
+// explainedRewrite is a system rewrite whose plan was explained for ranking.
+type explainedRewrite struct {
+	sql, category string
+	cost          float64
+}
+
+// indexBenefitEpsilon is the planner-cost change below which a hypothetical
+// index is treated as adding nothing.
+const indexBenefitEpsilon = 0.01
+
+// attributeIndexProjection projects an index DDL candidate with hypopg and
+// credits it only with savings the index itself produces. Its marginal
+// benefit (cost with the index minus cost without it) is measured on the
+// original query and on each explained rewrite, and the index is attributed to
+// the context where it adds the most. When that is a rewrite, the candidate is
+// reported as that rewrite plus the index, so its total stays comparable with
+// every other candidate's against the same baseline. An index that adds
+// nothing anywhere keeps its projection on the original query, which ranking
+// treats as no improvement, so rewrite-only savings never recommend it.
+func (s *InvestigationsService) attributeIndexProjection(ctx context.Context, connectionID, baseSQL string, baselineCost float64, idx queryrunner.ScoredCandidate, rewrites []explainedRewrite) queryrunner.ScoredCandidate {
+	proj := s.queriesSvc.ProjectIndexCost(ctx, &connectionID, baseSQL, idx.DDL, baselineCost)
+	if proj.Method != queryrunner.IndexProjectionHypopg || !proj.Available {
+		return queryrunner.ScoreIndexProjection(idx, proj)
+	}
+	best := proj.ProjectedCost - baselineCost
+	var enabling *explainedRewrite
+	var enabled queryrunner.IndexProjection
+	for i := range rewrites {
+		rw := &rewrites[i]
+		p := s.queriesSvc.ProjectIndexCost(ctx, &connectionID, rw.sql, idx.DDL, rw.cost)
+		if p.Method != queryrunner.IndexProjectionHypopg || !p.Available {
+			continue
+		}
+		if m := p.ProjectedCost - rw.cost; m < -indexBenefitEpsilon && m < best-indexBenefitEpsilon {
+			best, enabling, enabled = m, rw, p
+		}
+	}
+	if enabling == nil {
+		sc := queryrunner.ScoreIndexProjection(idx, proj)
+		if best >= -indexBenefitEpsilon && len(rewrites) > 0 {
+			sc.Rationale += " The hypothetical index lowers no planner cost, on the original query or on any generated rewrite."
+		}
+		return sc
+	}
+	enabled.BaselineCost = baselineCost
+	enabled.CostDelta = enabled.ProjectedCost - baselineCost
+	sc := queryrunner.ScoreIndexProjection(idx, enabled)
+	sc.Rationale += fmt.Sprintf(" Projected together with the %s rewrite, where the index helps most (rewrite alone %.2f, with this index %.2f: the index adds %.2f; on the original query it adds %.2f).", enabling.category, enabling.cost, enabled.ProjectedCost, best, proj.ProjectedCost-baselineCost)
+	return sc
 }
 
 func scoredCandidateToAPI(c queryrunner.ScoredCandidate) *investigations.RankedCandidate {
