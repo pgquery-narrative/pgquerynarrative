@@ -234,6 +234,14 @@ func TestPostgRESTReplayContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(admin.Close)
+	// This test reads the stderr log, which cannot prove that a parallel
+	// worker's ERROR echo is a worker (see parallelWorkerPIDs), so a timed-out
+	// parallel plan is refused as ambiguous there. Keep the timeout request on
+	// a serial plan; structured-log worker echoes are covered by
+	// TestPostgRESTStructuredLogs and the captured fixtures.
+	if _, err := admin.Exec(ctx, `ALTER TABLE api.big SET (parallel_workers = 0)`); err != nil {
+		t.Fatal(err)
+	}
 	app, err := helpers.AppPoolFromAdmin(ctx, admin, stack.ConnStr)
 	if err != nil {
 		t.Fatal(err)
