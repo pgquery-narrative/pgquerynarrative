@@ -169,7 +169,11 @@ func ParsePostgRESTLog(log string) (*PostgRESTCapture, error) {
 				pids = append(pids, stmts[i].pid)
 			}
 		}
-		return nil, fmt.Errorf("log excerpt holds %d PostgREST read requests (backend PIDs %s); include exactly one: keep one backend's lines (its [PID]) from one request's BEGIN to COMMIT", len(mainIdx), strings.Join(pids, ", "))
+		hint := ""
+		if !slices.ContainsFunc(recs, func(r logRecord) bool { return r.backend != "" }) {
+			hint = ". If the extra backends are parallel workers echoing a failed request, this log format cannot prove it; capture csvlog or jsonlog (PostgreSQL 13+), whose backend_type identifies workers"
+		}
+		return nil, fmt.Errorf("log excerpt holds %d PostgREST read requests (backend PIDs %s); include exactly one: keep one backend's lines (its [PID]) from one request's BEGIN to COMMIT%s", len(mainIdx), strings.Join(pids, ", "), hint)
 	}
 	main := stmts[mainIdx[0]]
 	if _, _, ok := parseSingleSelect(main.sql); !ok {
@@ -986,29 +990,22 @@ func ServerTimingDuration(header, metric string) (float64, bool) {
 }
 
 // parallelWorkerPIDs returns the backends the excerpt itself proves are
-// parallel workers: a record whose backend_type says so (csvlog/jsonlog), or
-// a worker-exit record that provably came from the postmaster. Any session
-// can RAISE LOG the same text, so csvlog/jsonlog require backend_type
-// "postmaster"; stderr cannot show the origin, so there the exit record's PID
-// must have logged nothing but worker-exit records (a session that raises it
-// also logs its own statement or CONTEXT under default settings).
+// parallel workers: a record whose backend_type says so, or a worker-exit
+// record whose backend_type is postmaster. Both need csvlog/jsonlog. stderr
+// never proves origin - any session can RAISE LOG the postmaster's text, and
+// terse, statement-suppressed logging leaves that PID with nothing else - so
+// there workers stay unproven and the excerpt stays ambiguous.
 func parallelWorkerPIDs(recs []logRecord) map[string]bool {
-	isExit := func(r logRecord) bool { return r.severity == "LOG" && workerExitRe.MatchString(r.msg) }
-	exitOnly := map[string]bool{}
-	for _, r := range recs {
-		if v, seen := exitOnly[r.pid]; !seen || v {
-			exitOnly[r.pid] = isExit(r)
-		}
-	}
 	out := map[string]bool{}
 	for _, r := range recs {
 		if r.backend == "parallel worker" {
 			out[r.pid] = true
 		}
-		if !isExit(r) || (r.backend != "postmaster" && (r.backend != "" || !exitOnly[r.pid])) {
-			continue
+		if r.backend == "postmaster" && r.severity == "LOG" {
+			if m := workerExitRe.FindStringSubmatch(r.msg); m != nil {
+				out[m[1]] = true
+			}
 		}
-		out[workerExitRe.FindStringSubmatch(r.msg)[1]] = true
 	}
 	return out
 }
