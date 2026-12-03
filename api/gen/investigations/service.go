@@ -453,7 +453,8 @@ type RankedCandidate struct {
 	Rank *int32
 	// True when dry-EXPLAIN or projected index metrics are available for ranking
 	Rankable bool
-	// Candidate rewrite SQL (sql_rewrite)
+	// Candidate rewrite SQL (sql_rewrite). For index_ddl, the exact rewrite the
+	// index was projected together with; its cost assumes both are applied
 	SQL *string
 	// Candidate DDL for expert review (index_ddl); never auto-applied
 	Ddl *string

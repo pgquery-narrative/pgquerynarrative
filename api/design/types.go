@@ -269,7 +269,7 @@ var RankedCandidate = Type("RankedCandidate", func() {
 	Attribute("kind", String, "sql_rewrite or index_ddl")
 	Attribute("rank", Int32, "1-based rank among rankable candidates; 0 when not rankable")
 	Attribute("rankable", Boolean, "True when dry-EXPLAIN or projected index metrics are available for ranking")
-	Attribute("sql", String, "Candidate rewrite SQL (sql_rewrite)")
+	Attribute("sql", String, "Candidate rewrite SQL (sql_rewrite). For index_ddl, the exact rewrite the index was projected together with; its cost assumes both are applied")
 	Attribute("ddl", String, "Candidate DDL for expert review (index_ddl); never auto-applied")
 	Attribute("rationale", String, "Short explanation")
 	Attribute("category", String)
