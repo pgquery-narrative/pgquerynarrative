@@ -10,6 +10,7 @@ import { TrustBar } from "@/components/trust-bar";
 import { PlanExplorer } from "@/components/plan-explorer";
 import { PlanCompare } from "@/components/plan-compare";
 import { InvestigationVerdict } from "@/components/investigation-verdict";
+import { bestRankedRewrite, indexRequiresRewrite } from "@/lib/ranked-candidates";
 import { InvestigationFix } from "@/components/investigation-fix";
 import { PostgRESTRequestPanel } from "@/components/postgrest-request";
 import { api, type Investigation, type RankedCandidate, type RewriteCandidate, type SecurityTrust, ApiError } from "@/api/client";
@@ -173,9 +174,10 @@ export default function InvestigatePage() {
       const items = res.candidates ?? [];
       setRankedCandidates(items);
       setRankRecommendation(res.recommendation ?? "");
-      // Only prefill from a candidate that actually ranked #1 (improved on the
-      // baseline) — never from a "not recommended" rewrite.
-      const best = items.find((c) => c.rank === 1 && c.sql);
+      // Only prefill from a ranked rewrite (improved on the baseline) — never
+      // from a "not recommended" one, and never from an index's enabling
+      // rewrite, whose ranked cost includes an index the comparison won't build.
+      const best = bestRankedRewrite(items);
       if (best?.sql) {
         setCandidateSql(best.sql);
         setSuggestRationale(best.rationale || "");
@@ -251,7 +253,7 @@ export default function InvestigatePage() {
     : investigation?.explain ? 2 : 0;
 
   const candidateRef = useRef<HTMLDivElement>(null);
-  const topRanked = rankedCandidates.find((c) => c.rank === 1 && c.sql);
+  const topRanked = bestRankedRewrite(rankedCandidates);
   const baselineCost = investigation?.explain?.total_cost;
   const projected = topRanked
     ? {
@@ -556,6 +558,11 @@ export default function InvestigatePage() {
                       {c.improved && c.improved.length > 0 && <> · {c.improved.join(", ")}</>}
                     </p>
                   )}
+                  {indexRequiresRewrite(c) && (
+                    <p className="font-medium text-amber-800 dark:text-amber-200">
+                      Requires this rewrite — the projected cost assumes both the rewrite and the index are applied:
+                    </p>
+                  )}
                   {c.sql && (
                     <div className="flex flex-wrap gap-2 items-start">
                       <pre className="flex-1 font-mono whitespace-pre-wrap break-all bg-muted/40 rounded p-2 max-h-28 overflow-auto">
@@ -569,7 +576,7 @@ export default function InvestigatePage() {
                           setSuggestRationale(c.rationale || "");
                         }}
                       >
-                        Use
+                        {indexRequiresRewrite(c) ? "Use rewrite" : "Use"}
                       </Button>
                     </div>
                   )}
