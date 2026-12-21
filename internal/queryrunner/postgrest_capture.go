@@ -82,12 +82,10 @@ var (
 	logPIDRe      = regexp.MustCompile(`\[(\d+)(?:-\d+)?\]`)
 	logQueryIDRe  = regexp.MustCompile(`\[\d+(?:-\d+)?\] (-?\d+)(?:\s|$)`)
 	logSQLStateRe = regexp.MustCompile(`^[0-9A-Z]{5}: `)
-	// workerExitRe is the postmaster's record of a parallel worker exiting.
-	workerExitRe = regexp.MustCompile(`^background worker "parallel worker" \(PID (\d+)\) exited`)
-	csvLogLineRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? [A-Za-z0-9+:-]+,`)
-	syslogLineRe = regexp.MustCompile(`^[A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \S+ [^\s\[]+\[\d+\]: \[\d+-\d+\]`)
-	endpointRe   = regexp.MustCompile(`^/[^?#\s]*$`)
-	gucNameRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]{0,62}$`)
+	csvLogLineRe  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? [A-Za-z0-9+:-]+,`)
+	syslogLineRe  = regexp.MustCompile(`^[A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \S+ [^\s\[]+\[\d+\]: \[\d+-\d+\]`)
+	endpointRe    = regexp.MustCompile(`^/[^?#\s]*$`)
+	gucNameRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]{0,62}$`)
 	// Settings whose values are safe to keep and matter to a replay.
 	replaySettingRe = regexp.MustCompile(`^(?i:timezone|datestyle|intervalstyle|work_mem|hash_mem_multiplier|plan_cache_mode|statement_timeout|jit|effective_cache_size|random_page_cost|seq_page_cost|join_collapse_limit|from_collapse_limit|max_parallel_workers_per_gather|enable_[a-z_]+|cpu_[a-z_]+_cost|parallel_[a-z_]+_cost)$`)
 )
@@ -124,6 +122,11 @@ type logStatement struct {
 	// at the moment this statement was appended — this statement's own
 	// transaction ownership, used the same way paramSet.txnEpoch is.
 	txnEpoch int
+	// worker: the record that logged this statement has csvlog/jsonlog
+	// backend_type "parallel worker". It is the record's own property, never
+	// its PID's: PIDs are reused, so a PID that was a worker earlier in the
+	// excerpt can belong to a client backend later.
+	worker bool
 }
 
 type logRecord struct {
@@ -157,7 +160,7 @@ func ParsePostgRESTLog(log string) (*PostgRESTCapture, error) {
 			mainIdx = append(mainIdx, i)
 		}
 	}
-	mainIdx = dropParallelWorkerEchoes(stmts, mainIdx, parallelWorkerPIDs(recs))
+	mainIdx = dropParallelWorkerEchoes(stmts, mainIdx)
 	switch len(mainIdx) {
 	case 0:
 		return nil, ErrNoPostgRESTRead
@@ -393,7 +396,7 @@ func splitLogRecords(log string) ([]logRecord, error) {
 		}
 		// Without the configured log_line_prefix, text here cannot distinguish
 		// %b (backend type) from client-controlled %a (application_name). Only
-		// structured backend_type or a postmaster exit record proves a worker.
+		// a structured record's own backend_type proves a worker.
 		recs = append(recs, logRecord{pid: pid[1], queryID: qid, severity: m[2], msg: logSQLStateRe.ReplaceAllString(m[3], "")})
 	}
 	return recs, nil
@@ -498,7 +501,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 		}
 		return len(stmts) - 1
 	}
-	finish := func(pid, statement string) {
+	finish := func(pid, statement, backend string) {
 		s := state(pid)
 		f := s.failure
 		if f == nil {
@@ -510,7 +513,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 				// log_statement logged the execute before it failed.
 				stmts[i].failure = f.msg
 			} else {
-				failed := logStatement{pid: pid, queryID: f.queryID, sql: statement, failure: f.msg}
+				failed := logStatement{pid: pid, queryID: f.queryID, sql: statement, failure: f.msg, worker: backend == parallelWorkerBackend}
 				switch {
 				case s.lastBind != nil && s.lastBind.sql == statement && s.lastBind.ps.present:
 					prepared := s.lastBind.prepared
@@ -554,7 +557,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 			}
 			continue
 		case "STATEMENT":
-			finish(r.pid, strings.TrimSpace(r.msg))
+			finish(r.pid, strings.TrimSpace(r.msg), r.backend)
 			continue
 		case "HINT", "QUERY", "LOCATION":
 			continue
@@ -562,7 +565,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 		// A new primary record closes any open error group and pending DETAIL,
 		// and settles any execute left pending by the previous record: this
 		// record either claims it (ERROR, right below) or supersedes it.
-		finish(r.pid, "")
+		finish(r.pid, "", "")
 		ownExecIdx := s.openExecIdx
 		s.detailStmt, s.detailBind, s.openExecIdx = -1, nil, -1
 		switch r.severity {
@@ -600,7 +603,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 		}
 		if e := logExecuteRe.FindStringSubmatch(r.msg); e != nil {
 			prepared := namedStatement(e[2])
-			st := logStatement{pid: r.pid, queryID: r.queryID, sql: strings.TrimSpace(e[3]), prepared: &prepared}
+			st := logStatement{pid: r.pid, queryID: r.queryID, sql: strings.TrimSpace(e[3]), prepared: &prepared, worker: r.backend == parallelWorkerBackend}
 			s.durStmt = -1
 			if e[1] != "" {
 				dur, err := parseLogDuration(e[1])
@@ -626,7 +629,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 		}
 	}
 	for pid := range states {
-		finish(pid, "")
+		finish(pid, "", "")
 	}
 	return stmts, all, nil
 }
@@ -989,38 +992,23 @@ func ServerTimingDuration(header, metric string) (float64, bool) {
 	return 0, false
 }
 
-// parallelWorkerPIDs returns the backends the excerpt itself proves are
-// parallel workers: a record whose backend_type says so, or a worker-exit
-// record whose backend_type is postmaster. Both need csvlog/jsonlog. stderr
-// never proves origin - any session can RAISE LOG the postmaster's text, and
-// terse, statement-suppressed logging leaves that PID with nothing else - so
-// there workers stay unproven and the excerpt stays ambiguous.
-func parallelWorkerPIDs(recs []logRecord) map[string]bool {
-	out := map[string]bool{}
-	for _, r := range recs {
-		if r.backend == "parallel worker" {
-			out[r.pid] = true
-		}
-		if r.backend == "postmaster" && r.severity == "LOG" {
-			if m := workerExitRe.FindStringSubmatch(r.msg); m != nil {
-				out[m[1]] = true
-			}
-		}
-	}
-	return out
-}
+// parallelWorkerBackend is csvlog/jsonlog's backend_type of a parallel worker.
+// stderr never proves it: any session can RAISE LOG a worker's or the
+// postmaster's text, and %b is indistinguishable from the client-set %a.
+const parallelWorkerBackend = "parallel worker"
 
 // dropParallelWorkerEchoes removes request candidates that are only a
 // parallel worker's own ERROR echoing its leader's statement (e.g. "could not
 // attach to dynamic shared area" when the leader is cancelled mid-startup).
 // Shape alone cannot tell such an echo from a separate request logged with
-// slow-query-only settings, so a candidate is dropped only when workers
-// proves its backend is a parallel worker, it carries no bind values of its
-// own (a worker never logs the portal's parameters), its backend logged
-// nothing else, and a non-worker backend logged the same statement. Anything
-// less keeps every candidate, so the excerpt is refused as ambiguous.
-func dropParallelWorkerEchoes(stmts []logStatement, idx []int, workers map[string]bool) []int {
-	if len(idx) < 2 || len(workers) == 0 {
+// slow-query-only settings, so a candidate is dropped only when its own record
+// proves it came from a parallel worker (see logStatement.worker), it carries
+// no bind values of its own (a worker never logs the portal's parameters), its
+// backend logged nothing else, and a non-worker backend logged the same
+// statement. Anything less keeps every candidate, so the excerpt is refused as
+// ambiguous.
+func dropParallelWorkerEchoes(stmts []logStatement, idx []int) []int {
+	if len(idx) < 2 {
 		return idx
 	}
 	logged := map[string]int{}
@@ -1032,9 +1020,9 @@ func dropParallelWorkerEchoes(stmts []logStatement, idx []int, workers map[strin
 	var out []int
 	for _, i := range idx {
 		w := stmts[i]
-		echo := workers[w.pid] && w.failure != "" && !w.ps.present && logged[w.pid] == 1 &&
+		echo := w.worker && w.failure != "" && !w.ps.present && logged[w.pid] == 1 &&
 			slices.ContainsFunc(idx, func(j int) bool {
-				return !workers[stmts[j].pid] && stmts[j].sql == w.sql
+				return !stmts[j].worker && stmts[j].sql == w.sql
 			})
 		if !echo {
 			out = append(out, i)

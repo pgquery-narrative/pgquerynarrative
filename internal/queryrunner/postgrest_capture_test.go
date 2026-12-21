@@ -1154,6 +1154,72 @@ func TestParsePostgRESTLogRealParallelWorkerEchoes(t *testing.T) {
 	}
 }
 
+// PIDs are reused. After the postmaster logs that worker PID 97 exited, a
+// new client backend can get PID 97 and run a genuine second request with the
+// same SQL that times out before bind (no parameters logged). Being a worker
+// is a property of a record's own backend_type, never of its PID: that
+// request must keep the excerpt ambiguous, not be dropped as an echo.
+func TestParsePostgRESTLogReusedWorkerPIDIsNotAnEcho(t *testing.T) {
+	const echoMsg = "could not attach to dynamic shared area"
+	t.Run("csvlog", func(t *testing.T) {
+		base := fixture(t, "postgrest_worker_echo.csv")
+		var echo []string
+		for _, line := range strings.Split(base, "\n") {
+			if strings.Contains(line, echoMsg) {
+				f, err := csv.NewReader(strings.NewReader(line)).Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				echo = f
+			}
+		}
+		if echo == nil || echo[3] != "96" || echo[23] != "parallel worker" || !strings.Contains(base, `(PID 97) exited`) {
+			t.Fatal("fixture shape changed")
+		}
+		// The same statement, now from a client backend on the reused PID 97.
+		echo[3], echo[5], echo[11], echo[12], echo[13], echo[23], echo[24] = "97", "6b0727a2.61", "ERROR", "57014", "canceling statement due to statement timeout", "client backend", ""
+		var b strings.Builder
+		w := csv.NewWriter(&b)
+		if err := w.Write(echo); err != nil {
+			t.Fatal(err)
+		}
+		w.Flush()
+		assertReusedPIDAmbiguous(t, strings.TrimRight(base, "\n")+"\n"+b.String())
+	})
+	t.Run("jsonlog", func(t *testing.T) {
+		base := fixture(t, "postgrest_worker_echo.json")
+		var echo map[string]any
+		for _, line := range strings.Split(base, "\n") {
+			if strings.Contains(line, echoMsg) {
+				if err := json.Unmarshal([]byte(line), &echo); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if echo == nil || echo["pid"] != float64(96) || echo["backend_type"] != "parallel worker" || !strings.Contains(base, `(PID 97) exited`) {
+			t.Fatal("fixture shape changed")
+		}
+		echo["pid"], echo["session_id"], echo["state_code"], echo["message"], echo["backend_type"] = 97, "6b0727a2.61", "57014", "canceling statement due to statement timeout", "client backend"
+		delete(echo, "leader_pid")
+		line, err := json.Marshal(echo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertReusedPIDAmbiguous(t, strings.TrimRight(base, "\n")+"\n"+string(line)+"\n")
+	})
+}
+
+func assertReusedPIDAmbiguous(t *testing.T, log string) {
+	t.Helper()
+	got, err := ParsePostgRESTLog(log)
+	if err == nil {
+		t.Fatalf("a genuine request on a reused worker PID was dropped as an echo; picked binds=%v", got.Binds)
+	}
+	if !strings.Contains(err.Error(), "2 PostgREST read requests") || !strings.Contains(err.Error(), "89, 97") {
+		t.Fatalf("want ambiguity naming backends 89 and 97, got %v", err)
+	}
+}
+
 // A real 1ms timeout can fire before PostgreSQL reaches bind, even with
 // log_min_duration_statement=0 and log_parameter_max_length_on_error=-1.
 // The context statement's parameters must never substitute for the missing

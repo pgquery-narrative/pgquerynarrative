@@ -235,7 +235,7 @@ func TestPostgRESTReplayContext(t *testing.T) {
 	}
 	t.Cleanup(admin.Close)
 	// This test reads the stderr log, which cannot prove that a parallel
-	// worker's ERROR echo is a worker (see parallelWorkerPIDs), so a timed-out
+	// worker's ERROR echo is a worker (see dropParallelWorkerEchoes), so a timed-out
 	// parallel plan is refused as ambiguous there. Keep the timeout request on
 	// a serial plan; structured-log worker echoes are covered by
 	// TestPostgRESTStructuredLogs and the captured fixtures.
