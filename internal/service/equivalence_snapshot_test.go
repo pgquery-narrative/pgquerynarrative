@@ -276,3 +276,43 @@ func TestCompareResultEquivalenceFallbackCountMatchesWhatItActuallySampled(t *te
 		t.Fatalf("FullCompare claims COUNT(*)=%d fully described the comparison, but %d rows were actually sampled — COUNT(*) and the sample fetch saw different database states", result.BeforeCount, result.SampleRows)
 	}
 }
+
+// SQL pasted from an editor often ends in a comment. Every read here wraps the
+// statement in a subquery, where `-- note` used to swallow the closing parenthesis.
+func TestRunAndEquivalenceAcceptSQLEndingInAComment(t *testing.T) {
+	ctx := context.Background()
+	container := helpers.RunPostgresContainer(t, ctx)
+	t.Cleanup(func() { _ = container.Terminate(ctx) })
+	connStr, err := container.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	equivalenceWaitForPostgres(t, ctx, connStr)
+	pool, err := pgxpool.New(ctx, connStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA eq; CREATE TABLE eq.t AS SELECT g AS n FROM generate_series(1, 50) g`); err != nil {
+		t.Fatal(err)
+	}
+	runner := queryrunner.NewRunner(pool, queryrunner.NewValidator([]string{"eq"}, 10000), 1000, 5*time.Second)
+
+	before := "SELECT n FROM eq.t WHERE n > 10 -- the slow one"
+	after := "SELECT n FROM eq.t WHERE n >= 11;\n-- candidate"
+	for _, sql := range []string{before, after} {
+		res, err := runner.Run(ctx, sql, 100)
+		if err != nil {
+			t.Fatalf("Run(%q): %v", sql, err)
+		}
+		if res.RowCount != 40 {
+			t.Fatalf("Run(%q) returned %d rows, want 40", sql, res.RowCount)
+		}
+	}
+	if got := compareResultEquivalence(ctx, runner, before, after); got.Status != EquivalenceVerifiedEqual {
+		t.Fatalf("equivalence = %s (%s), want %s", got.Status, got.Notes, EquivalenceVerifiedEqual)
+	}
+	if got := compareByCountAndSample(ctx, runner, before, after); got.Status != EquivalenceVerifiedEqual {
+		t.Fatalf("count-and-sample equivalence = %s (%s), want %s", got.Status, got.Notes, EquivalenceVerifiedEqual)
+	}
+}
