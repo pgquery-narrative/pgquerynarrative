@@ -37,7 +37,7 @@ side-effect free, so the validator applies its own policy on top of it:
 | File and large-object access (`pg_read_file`, `lo_import`, `lo_get`, …) | Denied | Reads outside the database |
 | Sequence mutation (`nextval`, `setval`) | Denied | A write, denied explicitly rather than relying on the transaction |
 | Backend/WAL/replication control, `pg_stat_*_reset` | Denied | Server-wide effects |
-| Second-query execution (`dblink`, `query_to_xml`, …) | Denied | Runs SQL that never passed validation |
+| Second-query execution (`dblink`, `query_to_xml`, `ts_stat`, `ts_rewrite`, `crosstab`, …) | Denied | Runs SQL that never passed validation |
 | `pg_notify` | Denied | Observable outside the transaction |
 | Schema-qualified functions, operators or types **outside** the allowlist | Denied | Operators and types are backed by functions in the same schema, so either reaches disallowed code without producing an ordinary function-call node |
 | `pg_catalog` / `information_schema` functions not named above | **Allowed** | Read-only catalog access |

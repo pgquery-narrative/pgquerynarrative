@@ -58,6 +58,20 @@ func TestValidator_FunctionPolicy(t *testing.T) {
 		{"SELECT pg_catalog.schema_to_xml('opendata', true, false, '')", apperrors.ErrFunctionNotAllowed},
 		{"SELECT xpath('//note/text()', database_to_xml(true, false, ''))", apperrors.ErrFunctionNotAllowed},
 		{"SELECT * FROM ts_stat('SELECT to_tsvector(note) FROM opendata.t')", apperrors.ErrFunctionNotAllowed},
+		{"SELECT ts_rewrite('a'::tsquery, 'SELECT ''a''::tsquery, plainto_tsquery(string_agg(rolname, '' '')) FROM pg_catalog.pg_roles')", apperrors.ErrFunctionNotAllowed},
+		{"SELECT pg_catalog.ts_rewrite('a'::tsquery, 'SELECT 1')", apperrors.ErrFunctionNotAllowed},
+		{"SELECT * FROM crosstab('SELECT a, b, c FROM opendata.t') AS ct(a text, b text)", apperrors.ErrFunctionNotAllowed},
+		{"SELECT * FROM connectby('opendata.t', 'id', 'parent', '1', 0) AS c(id int, parent int, level int)", apperrors.ErrFunctionNotAllowed},
+		// Other sessions' query text, which the pg_stat_activity view is refused for.
+		{"SELECT query FROM pg_catalog.pg_stat_get_activity(NULL)", apperrors.ErrFunctionNotAllowed},
+		{"SELECT pg_stat_get_backend_activity(s) FROM pg_stat_get_backend_idset() s", apperrors.ErrFunctionNotAllowed},
+		// Server directories and logs, slot and statistics control.
+		{"SELECT * FROM pg_ls_replslotdir('s')", apperrors.ErrFunctionNotAllowed},
+		{"SELECT pg_current_logfile()", apperrors.ErrFunctionNotAllowed},
+		{"SELECT pg_replication_slot_advance('s', '0/0')", apperrors.ErrFunctionNotAllowed},
+		{"SELECT * FROM pg_logical_slot_peek_binary_changes('s', NULL, NULL)", apperrors.ErrFunctionNotAllowed},
+		{"SELECT pg_stat_reset_slru()", apperrors.ErrFunctionNotAllowed},
+		{"SELECT pg_log_backend_memory_contexts(1)", apperrors.ErrFunctionNotAllowed},
 		// External systems.
 		{"SELECT dblink('host=x', 'SELECT 1')", apperrors.ErrFunctionNotAllowed},
 		{"SELECT pg_notify('c', 'p')", apperrors.ErrFunctionNotAllowed},
