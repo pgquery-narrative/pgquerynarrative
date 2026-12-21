@@ -10,7 +10,7 @@ import { TrustBar } from "@/components/trust-bar";
 import { PlanExplorer } from "@/components/plan-explorer";
 import { PlanCompare } from "@/components/plan-compare";
 import { InvestigationVerdict } from "@/components/investigation-verdict";
-import { bestRankedRewrite, indexRequiresRewrite } from "@/lib/ranked-candidates";
+import { bestRankedRewrite, indexProjectedWithRewrite } from "@/lib/ranked-candidates";
 import { InvestigationFix } from "@/components/investigation-fix";
 import { PostgRESTRequestPanel } from "@/components/postgrest-request";
 import { api, type Investigation, type RankedCandidate, type RewriteCandidate, type SecurityTrust, ApiError } from "@/api/client";
@@ -558,9 +558,9 @@ export default function InvestigatePage() {
                       {c.improved && c.improved.length > 0 && <> · {c.improved.join(", ")}</>}
                     </p>
                   )}
-                  {indexRequiresRewrite(c) && (
+                  {indexProjectedWithRewrite(c) && (
                     <p className="font-medium text-amber-800 dark:text-amber-200">
-                      Requires this rewrite — the projected cost assumes both the rewrite and the index are applied:
+                      Projected together with this rewrite — the cost assumes both the rewrite and the index are applied (the rationale says whether the index needs it):
                     </p>
                   )}
                   {c.sql && (
@@ -576,7 +576,7 @@ export default function InvestigatePage() {
                           setSuggestRationale(c.rationale || "");
                         }}
                       >
-                        {indexRequiresRewrite(c) ? "Use rewrite" : "Use"}
+                        {indexProjectedWithRewrite(c) ? "Use rewrite" : "Use"}
                       </Button>
                     </div>
                   )}

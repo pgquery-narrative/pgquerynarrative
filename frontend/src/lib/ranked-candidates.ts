@@ -10,8 +10,9 @@ export function bestRankedRewrite(items: RankedCandidate[]): RankedCandidate | u
     .sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0))[0];
 }
 
-// An index_ddl that carries SQL was projected together with that rewrite: its
+// An index_ddl that carries SQL was projected together with that rewrite (it may
+// or may not depend on it; the rationale says which): its
 // cost assumes both are applied.
-export function indexRequiresRewrite(c: RankedCandidate): boolean {
+export function indexProjectedWithRewrite(c: RankedCandidate): boolean {
   return c.kind === "index_ddl" && !!c.sql;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RankedCandidate } from "@/api/schema.gen";
-import { bestRankedRewrite, indexRequiresRewrite } from "./ranked-candidates";
+import { bestRankedRewrite, indexProjectedWithRewrite } from "./ranked-candidates";
 
 const rewrite = (rank: number | undefined, sql = "SELECT 1"): RankedCandidate => ({ kind: "sql_rewrite", rankable: true, rationale: "r", rank, sql });
 const index = (rank: number | undefined, sql?: string): RankedCandidate => ({ kind: "index_ddl", rankable: true, rationale: "i", rank, sql, ddl: "CREATE INDEX x ON t (a);" });
@@ -19,10 +19,10 @@ describe("bestRankedRewrite", () => {
   });
 });
 
-describe("indexRequiresRewrite", () => {
+describe("indexProjectedWithRewrite", () => {
   it("is true only for an index carrying SQL", () => {
-    expect(indexRequiresRewrite(index(1, "SELECT rewritten"))).toBe(true);
-    expect(indexRequiresRewrite(index(1))).toBe(false);
-    expect(indexRequiresRewrite(rewrite(1))).toBe(false);
+    expect(indexProjectedWithRewrite(index(1, "SELECT rewritten"))).toBe(true);
+    expect(indexProjectedWithRewrite(index(1))).toBe(false);
+    expect(indexProjectedWithRewrite(rewrite(1))).toBe(false);
   });
 });

@@ -328,3 +328,55 @@ func TestRankCandidatesReturnsEnablingSQLForDependentIndex(t *testing.T) {
 		})
 	}
 }
+
+// An index that already lowers the original query's cost, but is cheapest
+// paired with a rewrite, is returned with that rewrite and described as paired
+// with it, never as requiring it. The fixture asserts both premises.
+func TestRankCandidatesDoesNotCallAPairedIndexDependent(t *testing.T) {
+	pool, ctx := setupHypopgPool(t)
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA shop;
+		CREATE TABLE shop.orders (id bigint, created_at timestamptz, status text, payload text);
+		INSERT INTO shop.orders SELECT g, timestamptz '2025-01-01' + g * interval '90 seconds',
+		       CASE WHEN g % 50 = 0 THEN 'refunded' ELSE 'paid' END, repeat('x', 80)
+		FROM generate_series(1, 400000) g;
+		ANALYZE shop.orders;`); err != nil {
+		t.Fatal(err)
+	}
+	svc, runner, reqCtx := newRankService(t, pool, ctx, "shop")
+	const sql = `SELECT id, payload FROM shop.orders WHERE status = 'refunded' AND date_trunc('day', created_at) = '2025-06-15'`
+	inv, err := svc.Create(reqCtx, &investigations.CreateInvestigationPayload{Title: "paired index", SQL: sql})
+	if err != nil {
+		t.Fatalf("create: %s", validationMessage(err))
+	}
+	ranked, err := svc.RankCandidates(reqCtx, &investigations.RankCandidatesPayload{ID: inv.ID})
+	if err != nil {
+		t.Fatalf("rank: %s", validationMessage(err))
+	}
+	b, _ := json.Marshal(ranked)
+	var index *investigations.RankedCandidate
+	for _, c := range ranked.Candidates {
+		if c.Kind == "index_ddl" && c.SQL != nil && c.Rank != nil {
+			index = c
+		}
+	}
+	if index == nil {
+		t.Fatalf("fixture should yield a ranked index paired with a rewrite: %s", b)
+	}
+	if !helpsOriginal(rankIndexContexts(t, ctx, runner, sql, ranked, *index.Ddl)) {
+		t.Fatalf("fixture should yield an index that lowers the original query's cost on its own: %s", b)
+	}
+	if strings.Contains(index.Rationale, "Requires the") || !strings.Contains(index.Rationale, "which it does not require") {
+		t.Fatalf("an index that helps the original query is described as dependent on the rewrite: %s", index.Rationale)
+	}
+}
+
+// helpsOriginal reports whether the index lowers the original query's cost
+// (the context with empty sql).
+func helpsOriginal(contexts []rankIndexContext) bool {
+	for _, cx := range contexts {
+		if cx.sql == "" && cx.indexed-cx.alone < -.01 {
+			return true
+		}
+	}
+	return false
+}

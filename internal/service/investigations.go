@@ -1053,7 +1053,13 @@ func (s *InvestigationsService) attributeIndexProjection(ctx context.Context, co
 	enabled.CostDelta = enabled.ProjectedCost - baselineCost
 	sc := queryrunner.ScoreIndexProjection(idx, enabled)
 	sc.SQL = enabling.sql
-	sc.Rationale += fmt.Sprintf(" Requires the %s rewrite shown with it: projected together, that is the cheapest plan with this index (rewrite alone %.2f, with this index %.2f, so the index adds %.2f; on the original query the index adds %.2f).", enabling.category, enabling.cost, enabled.ProjectedCost, marginal, baseMarginal)
+	// An index that also lowers the original query's cost does not depend on
+	// the rewrite; it is only cheapest paired with it. Say which.
+	lead := fmt.Sprintf("Requires the %s rewrite shown with it", enabling.category)
+	if baseMarginal < -indexBenefitEpsilon {
+		lead = fmt.Sprintf("Paired with the %s rewrite shown with it, which it does not require (the index also lowers the original query's cost)", enabling.category)
+	}
+	sc.Rationale += fmt.Sprintf(" %s: projected together, that is the cheapest plan with this index (rewrite alone %.2f, with this index %.2f, so the index adds %.2f; on the original query the index adds %.2f).", lead, enabling.cost, enabled.ProjectedCost, marginal, baseMarginal)
 	return sc
 }
 
