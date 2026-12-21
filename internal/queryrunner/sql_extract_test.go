@@ -202,3 +202,20 @@ func TestExtractReadOnlySQLWrapsCleanly(t *testing.T) {
 		}
 	}
 }
+
+// The period-over-period LAG wrapper embeds the caller's SQL the same way.
+func TestBuildPeriodComparisonSQLAcceptsTrailingComments(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT month, revenue FROM demo.m; -- monthly",
+		"SELECT month, revenue FROM demo.m -- monthly",
+		"SELECT month, revenue FROM demo.m /* c */ ;",
+	} {
+		wrapped, err := BuildPeriodComparisonSQL(sql, "month", []string{"revenue"})
+		if err != nil {
+			t.Fatalf("%q: %v", sql, err)
+		}
+		if _, err := pg_query.Parse(wrapped); err != nil {
+			t.Errorf("%q: wrapped SQL does not parse: %v", sql, err)
+		}
+	}
+}
