@@ -2,7 +2,10 @@ package queryrunner
 
 import (
 	"errors"
+	"fmt"
 	"testing"
+
+	pg_query "github.com/pganalyze/pg_query_go/v6"
 
 	apperrors "github.com/pgquerynarrative/pgquerynarrative/internal/errors"
 )
@@ -24,6 +27,26 @@ func TestExtractReadOnlySQL(t *testing.T) {
 			name: "trailing semicolon",
 			sql:  "SELECT 1 FROM demo.sales;",
 			want: "SELECT 1 FROM demo.sales",
+		},
+		{
+			name: "trailing line comment",
+			sql:  "SELECT 1 FROM demo.sales -- top regions",
+			want: "SELECT 1 FROM demo.sales",
+		},
+		{
+			name: "comment after the semicolon",
+			sql:  "SELECT 1 FROM demo.sales;\n\n-- end of report",
+			want: "SELECT 1 FROM demo.sales",
+		},
+		{
+			name: "trailing block comment and semicolon",
+			sql:  "SELECT 1 FROM demo.sales /* why */ ;",
+			want: "SELECT 1 FROM demo.sales",
+		},
+		{
+			name: "inner and leading comments kept",
+			sql:  "-- report\nSELECT 1 -- one\nFROM demo.sales WHERE x = '--;' -- tail",
+			want: "-- report\nSELECT 1 -- one\nFROM demo.sales WHERE x = '--;'",
 		},
 		{
 			name:        "explain wrapper",
@@ -162,4 +185,37 @@ func FuzzExtractReadOnlySQL(f *testing.F) {
 			t.Fatalf("extracted SQL %q not re-extractable: %v", inner, err2)
 		}
 	})
+}
+
+// Every caller wraps the extracted text in a subquery; the wrapped form must parse.
+func TestExtractReadOnlySQLWrapsCleanly(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT 1 -- hi", "SELECT 1; -- hi", "SELECT 1\n-- hi\n", "SELECT 1 --", "SELECT 1;\n\n-- end",
+		"SELECT 1 /* c */", "-- lead\nSELECT 1", "SELECT $$ -- not a comment $$ -- real one",
+	} {
+		inner, _, err := ExtractReadOnlySQL(sql)
+		if err != nil {
+			t.Fatalf("%q: %v", sql, err)
+		}
+		if _, err := pg_query.Parse(fmt.Sprintf("SELECT * FROM (%s) AS pgqn_sub LIMIT $1", inner)); err != nil {
+			t.Errorf("%q extracted as %q does not wrap: %v", sql, inner, err)
+		}
+	}
+}
+
+// The period-over-period LAG wrapper embeds the caller's SQL the same way.
+func TestBuildPeriodComparisonSQLAcceptsTrailingComments(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT month, revenue FROM demo.m; -- monthly",
+		"SELECT month, revenue FROM demo.m -- monthly",
+		"SELECT month, revenue FROM demo.m /* c */ ;",
+	} {
+		wrapped, err := BuildPeriodComparisonSQL(sql, "month", []string{"revenue"})
+		if err != nil {
+			t.Fatalf("%q: %v", sql, err)
+		}
+		if _, err := pg_query.Parse(wrapped); err != nil {
+			t.Errorf("%q: wrapped SQL does not parse: %v", sql, err)
+		}
+	}
 }

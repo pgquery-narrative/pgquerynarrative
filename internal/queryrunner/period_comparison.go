@@ -33,7 +33,7 @@ type PeriodComparisonOutput struct {
 // BuildPeriodComparisonSQL wraps an aggregated time-series query with LAG window functions.
 // timeCol is the period dimension; measureCols are numeric measures to compare period-over-period.
 func BuildPeriodComparisonSQL(innerSQL, timeCol string, measureCols []string) (string, error) {
-	innerSQL = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(innerSQL), ";"))
+	innerSQL = statementText(strings.TrimSpace(innerSQL))
 	if innerSQL == "" || timeCol == "" || len(measureCols) == 0 {
 		return "", fmt.Errorf("period comparison requires inner SQL, time column, and at least one measure")
 	}
