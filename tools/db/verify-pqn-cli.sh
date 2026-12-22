@@ -102,7 +102,7 @@ t "investigate a pasted statement" alice 0 "Proven" investigate --sql "SELECT id
 t "investigate over the replica code path (measure there, record on the primary)" alice 0 "recorded on the primary" investigate --replica "$(dsn alice)" --sql "SELECT id FROM shop.orders WHERE created_at::date = '2025-06-15'"
 t "an index proposal is offered and labelled review only" alice 2 "review only" investigate --no-record --sql "SELECT id FROM shop.orders WHERE customer_id = 42 AND amount > 100"
 t "--json is machine readable" alice 0 '"proven": 1' investigate --json --no-record --sql "SELECT id FROM shop.orders WHERE date_trunc('day', created_at) = '2025-03-09'"
-echo "$LAST" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['candidates'][0]['verdict']=='Proven'" && ok "the JSON parses and carries the verdict" || bad "the JSON is malformed"
+printf '%s\n' "$LAST" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['candidates'][0]['verdict']=='Proven'" && ok "the JSON parses and carries the verdict" || bad "the JSON is malformed"
 
 echo "== A wrong rewrite is never an improvement"
 BEFORE="SELECT id FROM shop.orders WHERE date_trunc('day', created_at) = '2025-03-01'"

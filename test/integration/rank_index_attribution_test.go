@@ -80,7 +80,8 @@ func TestRankCandidatesCreditsIndexOnlyWithItsOwnBenefit(t *testing.T) {
 				if c.Kind == "sql_rewrite" {
 					rewrite = c
 				}
-				if c.Kind == "index_ddl" {
+				// The plain-column index; an expression index is listed beside it, unranked.
+				if c.Kind == "index_ddl" && !strings.Contains(*c.Ddl, "_expr_") {
 					index = c
 				}
 			}
@@ -147,7 +148,8 @@ func TestRankCandidatesPartitionPruningDoesNotCreditIndex(t *testing.T) {
 		if c.Kind == "sql_rewrite" {
 			rewrite = c
 		}
-		if c.Kind == "index_ddl" {
+		// The plain-column index; an expression index is listed beside it, unranked.
+		if c.Kind == "index_ddl" && !strings.Contains(*c.Ddl, "_expr_") {
 			index = c
 		}
 	}

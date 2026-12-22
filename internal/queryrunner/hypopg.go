@@ -116,6 +116,12 @@ func (r *Runner) ProjectIndexCost(ctx context.Context, sql, candidateDDL string,
 			return proj
 		}
 		out.FailureReason = classifyHypopgFailure(err)
+		if out.FailureReason == IndexFailureNotImmutable {
+			// Not a projection problem: PostgreSQL itself would refuse this
+			// CREATE INDEX, so no heuristic saving may be shown for it.
+			out.Rationale = "PostgreSQL cannot build this index: every function in an index expression must be IMMUTABLE"
+			return out
+		}
 		out.Rationale = fmt.Sprintf(
 			"hypopg present but projection failed (%s); using labeled heuristic — not planner-backed",
 			out.FailureReason,
@@ -144,12 +150,18 @@ func (r *Runner) ProjectIndexCost(ctx context.Context, sql, candidateDDL string,
 	return out
 }
 
+// IndexFailureNotImmutable is the FailureReason for an index expression
+// PostgreSQL refuses to index because it is not IMMUTABLE.
+const IndexFailureNotImmutable = "not_immutable"
+
 func classifyHypopgFailure(err error) string {
 	if err == nil {
 		return ""
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
+	case strings.Contains(msg, "must be marked immutable"):
+		return IndexFailureNotImmutable
 	case strings.Contains(msg, "permission denied") || strings.Contains(msg, "must be owner") || strings.Contains(msg, "insufficient"):
 		return "privilege_denied"
 	case strings.Contains(msg, "read-only") || strings.Contains(msg, "read only") || strings.Contains(msg, "cannot execute"):

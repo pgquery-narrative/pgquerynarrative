@@ -51,6 +51,12 @@ type PlanFinding struct {
 	// against the parent's actual partition key columns before deciding
 	// the finding is real.
 	FilterColumns []string
+	// Filter and Alias are the scan node's raw Filter text and range-table
+	// alias, kept on seq scan findings only so catalog enrichment can draft
+	// an expression index from the predicate (see expressionIndexFinding).
+	// They are not part of any API response.
+	Filter string
+	Alias  string
 }
 
 // Plan finding categories.
@@ -496,7 +502,7 @@ func walkPlanNode(node map[string]interface{}, rootCost float64, isRoot bool, fi
 		if isSeqScan {
 			category = CategorySeqScan
 		}
-		*findings = append(*findings, PlanFinding{
+		finding := PlanFinding{
 			NodeType:       nodeType,
 			Schema:         schema,
 			Relation:       relation,
@@ -507,7 +513,12 @@ func walkPlanNode(node map[string]interface{}, rootCost float64, isRoot bool, fi
 			Message:        msg,
 			Evidence:       seqScanEvidence(node, filter),
 			RelatedColumns: relatedColumnsForNode(node),
-		})
+		}
+		if isSeqScan {
+			finding.Filter = filter
+			finding.Alias, _ = node["Alias"].(string)
+		}
+		*findings = append(*findings, finding)
 	}
 
 	*findings = append(*findings, detectPlanSignals(node, nodeType, schema, relation, totalCost)...)
