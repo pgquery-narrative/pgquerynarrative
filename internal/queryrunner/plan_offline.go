@@ -30,9 +30,9 @@ func AnalyzePlanJSON(ctx context.Context, pool *pgxpool.Pool, planJSON []byte) (
 	if err != nil {
 		return nil, fmt.Errorf("analyze plan: %w", err)
 	}
-	findings := parsed.Findings
+	findings := withoutKeyFindings(parsed.Findings)
 	if pool != nil {
-		findings = (&Runner{pool: pool}).enrichExplainFindings(ctx, findings)
+		findings = (&Runner{pool: pool}).enrichExplainFindings(ctx, parsed.Findings)
 	}
 	return &PlanAnalysis{
 		TotalCost: parsed.TotalCost,

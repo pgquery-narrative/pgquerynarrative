@@ -66,11 +66,11 @@ const lowUseIndexScanThreshold = 0
 // context from the catalog, and suppresses low-value index recommendations.
 func (r *Runner) enrichExplainFindings(ctx context.Context, findings []PlanFinding) []PlanFinding {
 	if len(findings) == 0 {
-		return findings
+		return withoutKeyFindings(findings)
 	}
 	pool := r.activePool(ctx)
 	if pool == nil {
-		return findings
+		return withoutKeyFindings(findings)
 	}
 
 	type relKey struct {
@@ -95,7 +95,7 @@ func (r *Runner) enrichExplainFindings(ctx context.Context, findings []PlanFindi
 		keys[relKey{schema: schema, name: f.Relation}] = struct{}{}
 	}
 	if len(keys) == 0 {
-		return findings
+		return withoutKeyFindings(findings)
 	}
 
 	stats := make(map[relKey]tableCatalogStats, len(keys))
@@ -207,6 +207,14 @@ func (r *Runner) enrichExplainFindings(ctx context.Context, findings []PlanFindi
 		out = kept
 	}
 	out = append(out, exprFindings...)
+	// A key finding stands only on the index it drafts.
+	kept := out[:0]
+	for _, f := range out {
+		if f.IndexKeyFor == "" || (f.IndexAdvice != nil && f.IndexAdvice.CandidateDDL != "") {
+			kept = append(kept, f)
+		}
+	}
+	out = kept
 
 	// Beyond per-node enrichment, surface health issues with the *existing*
 	// indexes on every relation touched by this plan (duplicate prefixes,
@@ -219,6 +227,18 @@ func (r *Runner) enrichExplainFindings(ctx context.Context, findings []PlanFindi
 		}
 		reportedTables[k] = true
 		out = append(out, detectIndexIssues(k.schema, k.name, st.Indexes)...)
+	}
+	return out
+}
+
+// withoutKeyFindings drops the join- and sort-key findings, for a path that
+// cannot enrich them into index DDL.
+func withoutKeyFindings(findings []PlanFinding) []PlanFinding {
+	out := make([]PlanFinding, 0, len(findings))
+	for _, f := range findings {
+		if f.IndexKeyFor == "" {
+			out = append(out, f)
+		}
 	}
 	return out
 }

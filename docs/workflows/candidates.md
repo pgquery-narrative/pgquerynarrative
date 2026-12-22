@@ -82,6 +82,16 @@ planner would use the index, not how much it saves: expression indexes are
 `IMMUTABLE`, such as `extract(epoch FROM timestamptz_col)`) is dropped rather than
 shown with a heuristic saving.
 
+Keys on other plan nodes count too. A table read by a sequential scan only to be
+joined on a column (`o.customer_id = c.id` in a Hash, Merge or Nested Loop join) gets
+an index on that join key, and a table read in full and sorted only so a `LIMIT` can
+keep the first rows (`ORDER BY amount DESC LIMIT 20`) gets an index on the sort key,
+in either case after the scan's equality filter columns (`WHERE status = 'paid'
+ORDER BY created_at DESC LIMIT 20` gives `(status, created_at)`). These are plain
+column indexes, so HypoPG projects them with the table's real statistics and they
+are ranked like any other index. A key an existing index already covers is not
+reported.
+
 ## Human review
 
 Every candidate (rewrite or index) is a proposal. Applying it (running the DDL,
