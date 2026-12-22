@@ -57,6 +57,10 @@ type PlanFinding struct {
 	// They are not part of any API response.
 	Filter string
 	Alias  string
+	// IndexKeyFor is "join" or "sort" for a finding keyIndexFindings drafted
+	// for a key on another plan node. Such a finding is a claim only an index
+	// draft can back, so catalog enrichment drops it unless it yields DDL.
+	IndexKeyFor string
 }
 
 // Plan finding categories.
@@ -454,7 +458,7 @@ func collectPlanFindings(node map[string]interface{}) []PlanFinding {
 	var findings []PlanFinding
 	rootCost, _ := asFloat64(node["Total Cost"])
 	walkPlanNode(node, rootCost, true, &findings)
-	return findings
+	return append(findings, keyIndexFindings(node)...)
 }
 
 func walkPlanNode(node map[string]interface{}, rootCost float64, isRoot bool, findings *[]PlanFinding) {
