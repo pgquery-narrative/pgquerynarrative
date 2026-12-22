@@ -406,7 +406,8 @@ func collectUnqualifiedTables(node interface{}, cteNames map[string]struct{}, fo
 //   - pg_sleep holds a connection for its whole duration;
 //   - server-side file and large-object access reads outside the database;
 //   - backend/replication control affects the whole server;
-//   - dblink and the query_to_xml family execute a *second*, unvalidated query.
+//   - dblink, ts_rewrite, crosstab and the query_to_xml family execute a
+//     *second*, unvalidated query.
 //
 // Sequence and large-object writers are listed for an explicit, named error
 // even though the read-only transaction would also reject them.
@@ -430,6 +431,9 @@ var deniedFunctions = map[string]struct{}{
 	"pg_ls_dir": {}, "pg_stat_file": {},
 	"pg_ls_logdir": {}, "pg_ls_waldir": {}, "pg_ls_tmpdir": {},
 	"pg_ls_archive_statusdir": {},
+	"pg_ls_logicalsnapdir":    {}, "pg_ls_logicalmapdir": {},
+	"pg_ls_replslotdir": {}, "pg_ls_summariesdir": {},
+	"pg_current_logfile": {},
 
 	// Large objects (server-side file I/O and writes).
 	"lo_import": {}, "lo_export": {}, "lo_create": {}, "lo_unlink": {},
@@ -458,6 +462,11 @@ var deniedFunctions = map[string]struct{}{
 	"pg_logical_slot_get_changes":         {},
 	"pg_logical_slot_peek_changes":        {},
 	"pg_logical_emit_message":             {},
+	"pg_logical_slot_get_binary_changes":  {},
+	"pg_logical_slot_peek_binary_changes": {},
+	"pg_replication_slot_advance":         {},
+	"pg_log_backend_memory_contexts":      {},
+	"pg_import_system_collations":         {},
 	"pg_replication_origin_create":        {},
 	"pg_replication_origin_drop":          {},
 	"pg_replication_origin_session_setup": {},
@@ -481,6 +490,15 @@ var deniedFunctions = map[string]struct{}{
 	"database_to_xml": {}, "database_to_xmlschema": {}, "database_to_xml_and_xmlschema": {},
 	// Runs a query string of its own and returns word statistics of the result.
 	"ts_stat": {},
+	// ts_rewrite(query, 'SELECT target, substitute FROM ...') runs its second argument as a query.
+	"ts_rewrite": {},
+	// tablefunc: crosstab runs its text arguments as queries; connectby reads a table named by a string.
+	"crosstab": {}, "crosstab2": {}, "crosstab3": {}, "crosstab4": {},
+	"connectby": {},
+
+	// Every session's in-flight query text, whenever the role holds pg_read_all_stats; the
+	// pg_stat_activity view over them is already refused as a pg_catalog relation.
+	"pg_stat_get_activity": {}, "pg_stat_get_backend_activity": {},
 
 	// Reach external systems.
 	"dblink": {}, "dblink_exec": {}, "dblink_connect": {},
@@ -492,6 +510,10 @@ var deniedFunctions = map[string]struct{}{
 	"pg_stat_reset_single_table_counters":    {},
 	"pg_stat_reset_single_function_counters": {},
 	"pg_stat_statements_reset":               {},
+	"pg_stat_reset_slru":                     {},
+	"pg_stat_reset_replication_slot":         {},
+	"pg_stat_reset_subscription_stats":       {},
+	"pg_stat_reset_backend_stats":            {},
 }
 
 // functionSchemaAlwaysAllowed are the read-only system catalogs whose functions

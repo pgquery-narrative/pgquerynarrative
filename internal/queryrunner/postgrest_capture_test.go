@@ -8,6 +8,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -1071,4 +1072,254 @@ func TestParsePostgRESTLogRPCJSONPayloadNeedsExplicitCast(t *testing.T) {
 	if n, _ := postgrestJSONPayloadCast(realPostgRESTLog(t)); n != 0 {
 		t.Fatalf("ordinary GET falsely matched the RPC JSON-payload shape: bind %d", n)
 	}
+}
+
+// stderr cannot prove which backend a record came from: an exit-only PID or
+// a postmaster-shaped line can be produced by any session's RAISE LOG. A
+// worker's ERROR echo therefore keeps a stderr excerpt ambiguous, and the
+// refusal points at the structured formats that can prove it.
+func TestParsePostgRESTLogStderrWorkerEchoStaysAmbiguous(t *testing.T) {
+	log := strings.Replace(fixture(t, "postgrest_timeout.log"),
+		`[114] 5261148727031343563 app= FATAL:  terminating background worker "parallel worker" due to administrator command`,
+		`[114] 5261148727031343563 app= ERROR:  could not attach to dynamic shared area`, 1)
+	if !strings.Contains(log, "could not attach") {
+		t.Fatal("fixture shape changed")
+	}
+	for name, excerpt := range map[string]string{
+		"constructed":       log,
+		"real capture":      fixture(t, "postgrest_worker_echo.log"),
+		"real, no exit log": dropLines(fixture(t, "postgrest_worker_echo.log"), "exited with exit code"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := ParsePostgRESTLog(excerpt)
+			if err == nil {
+				t.Fatalf("stderr worker echo resolved without provable origin: binds=%v", got.Binds)
+			}
+			if !strings.Contains(err.Error(), "PostgREST read requests") || !strings.Contains(err.Error(), "csvlog or jsonlog") {
+				t.Fatalf("refusal should explain the ambiguity and the fix: %v", err)
+			}
+		})
+	}
+}
+
+// Two backends that each failed the same statement with nothing else logged
+// are indistinguishable: still refused, not resolved by guessing.
+func TestParsePostgRESTLogEqualWeightFailuresStayAmbiguous(t *testing.T) {
+	stmt := `WITH pgrst_source AS ( SELECT "api"."big"."id" FROM "api"."big" )  SELECT null::bigint AS total_result_set FROM ( SELECT * FROM pgrst_source ) _postgrest_t`
+	var b strings.Builder
+	for _, pid := range []string{"201", "202"} {
+		fmt.Fprintf(&b, "2026-10-08 17:38:15.349 UTC [%s] 0 app= ERROR:  could not attach to dynamic shared area\n", pid)
+		fmt.Fprintf(&b, "2026-10-08 17:38:15.349 UTC [%s] 0 app= STATEMENT:  %s\n", pid, stmt)
+	}
+	if _, err := ParsePostgRESTLog(b.String()); err == nil || !strings.Contains(err.Error(), "2 PostgREST read requests") {
+		t.Fatalf("equal-weight failures must stay ambiguous, got %v", err)
+	}
+}
+
+// dropLines returns log without the lines containing substr.
+func dropLines(log, substr string) string {
+	var keep []string
+	for _, l := range strings.Split(log, "\n") {
+		if !strings.Contains(l, substr) {
+			keep = append(keep, l)
+		}
+	}
+	return strings.Join(keep, "\n")
+}
+
+// Real excerpts (PostgreSQL 18, PostgREST 16.4, 1ms statement_timeout) in
+// which parallel workers logged their own ERROR carrying the leader's
+// statement. csvlog/jsonlog identify the workers by each record's own
+// backend_type, with or without the postmaster's exit records. (The stderr
+// capture of the same situation stays ambiguous; see
+// TestParsePostgRESTLogStderrWorkerEchoStaysAmbiguous.)
+func TestParsePostgRESTLogRealParallelWorkerEchoes(t *testing.T) {
+	check := func(t *testing.T, log string) {
+		t.Helper()
+		got, err := ParsePostgRESTLog(log)
+		if err != nil {
+			t.Fatalf("worker echo made the excerpt ambiguous: %v", err)
+		}
+		if got.Role != "slow_role" || !reflect.DeepEqual(got.Binds, []string{"1", "0"}) || !strings.Contains(got.Failure, "statement timeout") {
+			t.Fatalf("leader's request not recovered: %+v", got)
+		}
+	}
+	for _, name := range []string{"postgrest_worker_echo.csv", "postgrest_worker_echo.json"} {
+		t.Run(name, func(t *testing.T) { check(t, fixture(t, name)) })
+	}
+	for _, name := range []string{"postgrest_worker_echo.csv", "postgrest_worker_echo.json"} {
+		t.Run(name+" without postmaster exit lines", func(t *testing.T) {
+			check(t, dropLines(fixture(t, name), "exited with exit code"))
+		})
+	}
+}
+
+// PIDs are reused. After the postmaster logs that worker PID 97 exited, a
+// new client backend can get PID 97 and run a genuine second request with the
+// same SQL that times out before bind (no parameters logged). Being a worker
+// is a property of a record's own backend_type, never of its PID: that
+// request must keep the excerpt ambiguous, not be dropped as an echo.
+func TestParsePostgRESTLogReusedWorkerPIDIsNotAnEcho(t *testing.T) {
+	const echoMsg = "could not attach to dynamic shared area"
+	t.Run("csvlog", func(t *testing.T) {
+		base := fixture(t, "postgrest_worker_echo.csv")
+		var echo []string
+		for _, line := range strings.Split(base, "\n") {
+			if strings.Contains(line, echoMsg) {
+				f, err := csv.NewReader(strings.NewReader(line)).Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				echo = f
+			}
+		}
+		if echo == nil || echo[3] != "96" || echo[23] != "parallel worker" || !strings.Contains(base, `(PID 97) exited`) {
+			t.Fatal("fixture shape changed")
+		}
+		// The same statement, now from a client backend on the reused PID 97.
+		echo[3], echo[5], echo[11], echo[12], echo[13], echo[23], echo[24] = "97", "6b0727a2.61", "ERROR", "57014", "canceling statement due to statement timeout", "client backend", ""
+		var b strings.Builder
+		w := csv.NewWriter(&b)
+		if err := w.Write(echo); err != nil {
+			t.Fatal(err)
+		}
+		w.Flush()
+		assertReusedPIDAmbiguous(t, strings.TrimRight(base, "\n")+"\n"+b.String())
+	})
+	t.Run("jsonlog", func(t *testing.T) {
+		base := fixture(t, "postgrest_worker_echo.json")
+		var echo map[string]any
+		for _, line := range strings.Split(base, "\n") {
+			if strings.Contains(line, echoMsg) {
+				if err := json.Unmarshal([]byte(line), &echo); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if echo == nil || echo["pid"] != float64(96) || echo["backend_type"] != "parallel worker" || !strings.Contains(base, `(PID 97) exited`) {
+			t.Fatal("fixture shape changed")
+		}
+		echo["pid"], echo["session_id"], echo["state_code"], echo["message"], echo["backend_type"] = 97, "6b0727a2.61", "57014", "canceling statement due to statement timeout", "client backend"
+		delete(echo, "leader_pid")
+		line, err := json.Marshal(echo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertReusedPIDAmbiguous(t, strings.TrimRight(base, "\n")+"\n"+string(line)+"\n")
+	})
+}
+
+func assertReusedPIDAmbiguous(t *testing.T, log string) {
+	t.Helper()
+	got, err := ParsePostgRESTLog(log)
+	if err == nil {
+		t.Fatalf("a genuine request on a reused worker PID was dropped as an echo; picked binds=%v", got.Binds)
+	}
+	if !strings.Contains(err.Error(), "2 PostgREST read requests") || !strings.Contains(err.Error(), "89, 97") {
+		t.Fatalf("want ambiguity naming backends 89 and 97, got %v", err)
+	}
+}
+
+// A real 1ms timeout can fire before PostgreSQL reaches bind, even with
+// log_min_duration_statement=0 and log_parameter_max_length_on_error=-1.
+// The context statement's parameters must never substitute for the missing
+// request parameters. Captured on PostgreSQL 18 / PostgREST 16.4; request
+// headers removed from the fixture.
+func TestParsePostgRESTLogTimeoutBeforeBind(t *testing.T) {
+	got, err := ParsePostgRESTLog(fixture(t, "postgrest_timeout_before_bind.csv"))
+	if got != nil || err == nil {
+		t.Fatalf("request without logged bind values must be refused, got %+v, %v", got, err)
+	}
+	for _, detail := range []string{"parameters are not in the log", "before binding", "cannot be replayed"} {
+		if !strings.Contains(err.Error(), detail) {
+			t.Fatalf("missing-parameter refusal should explain the early timeout: %v", err)
+		}
+	}
+}
+
+// A second backend that failed the same statement is a separate request
+// unless it is proven to be a parallel worker: differing binds, a missing
+// bind log, its own transaction, or its own PostgREST identity must all keep
+// the excerpt ambiguous rather than silently pick one request.
+func TestParsePostgRESTLogSeparateFailedRequestsStayAmbiguous(t *testing.T) {
+	base := fixture(t, "postgrest_timeout.log")
+	stmt := mainSQL(t, base)
+	const p = "2026-10-08 17:39:15.349 UTC [%s] 5261148727031343563 app=PostgREST 16.4 "
+	line := func(pid, rest string) string { return fmt.Sprintf(p, pid) + rest + "\n" }
+	var sameRequestOtherRole strings.Builder
+	for _, l := range strings.Split(base, "\n") {
+		if strings.Contains(l, "[106]") {
+			sameRequestOtherRole.WriteString(strings.ReplaceAll(strings.ReplaceAll(l, "[106]", "[204]"), "slow_role", "web_anon") + "\n")
+		}
+	}
+	for name, extra := range map[string]string{
+		"application name resembles worker metadata": strings.ReplaceAll(
+			line("205", "ERROR:  canceling statement due to statement timeout")+line("205", "STATEMENT:  "+stmt),
+			"app=PostgREST 16.4", "app=parallel worker"),
+		"different binds": line("201", "ERROR:  canceling statement due to statement timeout") +
+			line("201", "CONTEXT:  unnamed portal with parameters: $1 = '99', $2 = '100'") +
+			line("201", "STATEMENT:  "+stmt),
+		"no logged binds": line("202", "ERROR:  canceling statement due to statement timeout") +
+			line("202", "STATEMENT:  "+stmt),
+		"own transaction": line("203", "LOG:  duration: 0.010 ms  execute 0: BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY") +
+			line("203", "ERROR:  canceling statement due to statement timeout") +
+			line("203", "STATEMENT:  "+stmt),
+		"different identity": sameRequestOtherRole.String(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := ParsePostgRESTLog(base + "\n" + extra)
+			if err == nil {
+				t.Fatalf("two requests accepted as one: binds=%v role=%s", got.Binds, got.Role)
+			}
+			if !strings.Contains(err.Error(), "2 PostgREST read requests") {
+				t.Fatalf("wrong refusal: %v", err)
+			}
+		})
+	}
+}
+
+// Any session can write a LOG record whose text matches the postmaster's
+// worker-exit message (DO $$ BEGIN RAISE LOG '...'; END $$). Such a forged
+// record must never mark a separate, genuine failed request as a worker echo.
+func TestParsePostgRESTLogForgedWorkerExitStaysAmbiguous(t *testing.T) {
+	t.Run("csvlog record from a client backend", func(t *testing.T) {
+		recs, err := csv.NewReader(strings.NewReader(fixture(t, "postgrest_worker_echo.csv"))).ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var echo, exit []string
+		for _, f := range recs {
+			switch {
+			case echo == nil && f[23] == "parallel worker" && f[11] == "ERROR":
+				echo = slices.Clone(f)
+			case exit == nil && f[23] == "postmaster" && strings.Contains(f[13], "exited with exit code"):
+				exit = slices.Clone(f)
+			}
+		}
+		if echo == nil || exit == nil {
+			t.Fatal("fixture shape changed")
+		}
+		// A genuine second request that failed bare on its own backend...
+		echo[3], echo[22], echo[23], echo[24] = "301", "PostgREST 16.4", "client backend", ""
+		// ...and a client backend's RAISE LOG imitating the postmaster.
+		exit[3], exit[22], exit[23] = "302", "psql", "client backend"
+		exit[13] = `background worker "parallel worker" (PID 301) exited with exit code 1`
+		var b strings.Builder
+		w := csv.NewWriter(&b)
+		_ = w.WriteAll(append(recs, echo, exit))
+		if _, err := ParsePostgRESTLog(b.String()); err == nil || !strings.Contains(err.Error(), "PostgREST read requests") {
+			t.Fatalf("forged exit record collapsed two requests, got %v", err)
+		}
+	})
+	t.Run("stderr line from a backend that also ran statements", func(t *testing.T) {
+		base := fixture(t, "postgrest_timeout.log")
+		stmt := mainSQL(t, base)
+		const p = "2026-10-08 17:39:15.349 UTC [%s] 5261148727031343563 app=PostgREST 16.4 "
+		forged := fmt.Sprintf(p, "303") + "ERROR:  canceling statement due to statement timeout\n" +
+			fmt.Sprintf(p, "303") + "STATEMENT:  " + stmt + "\n" +
+			fmt.Sprintf(p, "106") + `LOG:  background worker "parallel worker" (PID 303) exited with exit code 1` + "\n"
+		if _, err := ParsePostgRESTLog(base + "\n" + forged); err == nil || !strings.Contains(err.Error(), "PostgREST read requests") {
+			t.Fatalf("forged exit line collapsed two requests, got %v", err)
+		}
+	})
 }

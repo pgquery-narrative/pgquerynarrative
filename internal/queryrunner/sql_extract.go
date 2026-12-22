@@ -66,7 +66,31 @@ func ExtractReadOnlySQL(sql string) (inner string, wasExplain bool, err error) {
 	if stmt.GetSelectStmt() == nil {
 		return "", false, errors.ErrOnlySelectAllowed
 	}
-	return trimmed, false, nil
+	return statementText(trimmed), false, nil
+}
+
+// statementText cuts sql after its last real token, dropping a trailing
+// semicolon and any comment that follows. Every caller embeds the result in a
+// wrapper — `SELECT * FROM (%s) AS pgqn_sub`, the equivalence aggregates — where
+// a trailing `-- note` would comment out the closing parenthesis and `; -- note`
+// would leave a semicolon inside it, failing a valid query as a syntax error.
+func statementText(sql string) string {
+	scan, err := pg_query.Scan(sql)
+	if err != nil {
+		return sql
+	}
+	end := -1
+	for _, tok := range scan.GetTokens() {
+		switch tok.GetToken() {
+		case pg_query.Token_SQL_COMMENT, pg_query.Token_C_COMMENT, pg_query.Token_ASCII_59:
+			continue
+		}
+		end = int(tok.GetEnd())
+	}
+	if end <= 0 || end > len(sql) {
+		return sql
+	}
+	return sql[:end]
 }
 
 // validateExplainStmtOptions rejects EXPLAIN options that the server does not

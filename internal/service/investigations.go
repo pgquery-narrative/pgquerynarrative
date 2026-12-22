@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -451,7 +453,124 @@ func (s *InvestigationsService) Get(ctx context.Context, payload *investigations
 	inv.FixBaselineMeanMs = fixBaselineMean
 	inv.FixConfirmedMeanMs = fixConfirmedMean
 	inv.Candidates = s.loadInvestigationCandidates(ctx, inv.ID, inv.CandidateSQL)
+	applyInvestigationVisibility(ctx, &inv)
 	return &inv, nil
+}
+
+// applyInvestigationVisibility enforces role-gated access to raw investigation
+// evidence, mirroring applySQLVisibility for reports.go's ReportsService (the
+// parallel resource): a Viewer (or any role that is not admin or analyst)
+// must not see the SQL that produced an investigation, its captured bind
+// values, candidate SQL, or any literal value embedded in a plan finding, a
+// rolled-up diagnosis cause, or a captured PostgreSQL failure. Called from
+// Get, which List also calls once per row, so the two read paths can never
+// drift apart. Every write path that returns an *investigations.Investigation
+// (Create, CreateFromPostgrest, AddCandidate, RankCandidates, ...) does so by
+// calling Get, so this is the single place that needs to apply it.
+func applyInvestigationVisibility(ctx context.Context, inv *investigations.Investigation) {
+	if inv == nil {
+		return
+	}
+	role := strings.ToLower(strings.TrimSpace(auth.PrincipalFromContext(ctx).Role))
+	if auth.IsAdminRole(role) || role == auth.RoleAnalyst {
+		return
+	}
+	inv.SQL = ""
+	// A hash of the literal-bearing SQL text is a guessing oracle for its literals.
+	inv.QueryFingerprint = nil
+	inv.Binds = nil
+	inv.CandidateSQL = nil
+	redactExplainEvidence(inv.Explain)
+	redactExplainEvidence(inv.CandidateExplain)
+	redactComparisonEvidence(inv.Comparison)
+	if inv.PostgrestRequest != nil {
+		pr := *inv.PostgrestRequest
+		pr.Failure = nil
+		inv.PostgrestRequest = &pr
+	}
+	for _, c := range inv.Candidates {
+		if c == nil {
+			continue
+		}
+		c.CandidateSQL = ""
+		c.Binds = nil
+		redactExplainEvidence(c.CandidateExplain)
+		redactComparisonEvidence(c.Comparison)
+	}
+}
+
+// redactExplainEvidence clears the explained SQL, the raw EXPLAIN plan JSON,
+// and strips any literal EXPLAIN filter clause embedded in a finding's
+// Message/Evidence or a rolled-up diagnosis cause's Evidence. Plan is
+// PostgreSQL's own raw EXPLAIN (FORMAT JSON) output, which carries the same
+// literal filter/join/sort text ("Filter", "Index Cond", "Hash Cond", ...) at
+// arbitrary depth, in a shape too open-ended to scrub field by field; the
+// query shape and literals it exposes are no less sensitive than SQL itself,
+// so it is withheld outright rather than partially redacted. See
+// story.RedactLiteralFilterText's doc comment for why a captured literal
+// cannot be trusted to mark its own safe boundary.
+func redactExplainEvidence(exp *investigations.ExplainQueryResult) {
+	if exp == nil {
+		return
+	}
+	// Re-derive the columns the stored plan actually proves before dropping
+	// it: findings stored by an older extractor can carry string-literal
+	// tokens as "columns" (and IndexAdvice built from them).
+	planCols := queryrunner.PlanColumnNames(exp.Plan)
+	exp.SQL = ""
+	exp.Plan = nil
+	for _, f := range exp.Findings {
+		if f == nil {
+			continue
+		}
+		f.Message = story.RedactLiteralFilterText(f.Message)
+		f.Evidence = story.RedactFilterEvidence(f.Evidence)
+		var kept []string
+		for _, c := range f.RelatedColumns {
+			if planCols[c] {
+				kept = append(kept, c)
+			}
+		}
+		f.RelatedColumns = kept
+		if f.IndexAdvice != nil && slices.ContainsFunc(f.IndexAdvice.RelatedColumns, func(c string) bool { return !planCols[c] }) {
+			f.IndexAdvice = nil
+		}
+	}
+	if exp.Diagnosis == nil {
+		return
+	}
+	redactCauseEvidence := func(c *investigations.PlanDiagnosisCause) {
+		if c == nil || len(c.Evidence) == 0 {
+			return
+		}
+		out := make([]string, len(c.Evidence))
+		for i, e := range c.Evidence {
+			out[i] = story.RedactLiteralFilterText(e)
+		}
+		c.Evidence = out
+	}
+	redactCauseEvidence(exp.Diagnosis.RootCause)
+	for _, c := range exp.Diagnosis.Causes {
+		redactCauseEvidence(c)
+	}
+}
+
+// redactComparisonEvidence applies redactExplainEvidence to both sides of a
+// comparison, and withholds a free-text equivalence note that can quote a
+// literal value from a failed comparison's error — only the Unverified
+// status's Notes carries that risk (see story.RedactSQL's doc comment on
+// EquivalenceValidation.Notes for why every other status is a fixed template
+// over counts/booleans and is left alone).
+func redactComparisonEvidence(cmp *investigations.ComparePlansResult) {
+	if cmp == nil {
+		return
+	}
+	redactExplainEvidence(cmp.Before)
+	redactExplainEvidence(cmp.After)
+	if cmp.ResultEquivalenceStatus != nil && *cmp.ResultEquivalenceStatus == "Unverified" && cmp.ResultEquivalenceNotes != nil {
+		note := "Equivalence check could not be verified; details withheld because SQL access is restricted for this view."
+		cmp.ResultEquivalenceNotes = &note
+	}
 }
 
 // fixTransitions is the allowed fix_status graph for *user-driven* transitions.
@@ -565,6 +684,21 @@ func (s *InvestigationsService) UpdateFix(ctx context.Context, payload *investig
 	return s.Get(ctx, &investigations.GetPayload{ID: payload.ID})
 }
 
+// columnTypeResolverFor returns a queryrunner.ColumnTypeResolver backed by
+// the runner for connectionID, so a col::text/col::numeric cast can be
+// dropped when the catalog proves it a no-op (see
+// SuggestRewritesForInvestigationWithTypes). Returns nil — "no catalog
+// access, decline every cast" — whenever that connection's runner cannot be
+// resolved; this must never fail the caller's own request just because
+// catalog-aware cast rewriting could not be attempted.
+func (s *InvestigationsService) columnTypeResolverFor(connectionID string) queryrunner.ColumnTypeResolver {
+	runner, err := s.queriesSvc.runnerFor(&connectionID)
+	if err != nil || runner == nil {
+		return nil
+	}
+	return runner.ResolveColumnType
+}
+
 // SuggestRewrite proposes AST-based candidate rewrites from the investigation
 // SQL and stored plan findings. Does not require demo scenarios or a pasted rewrite.
 func (s *InvestigationsService) SuggestRewrite(ctx context.Context, payload *investigations.SuggestRewritePayload) (*investigations.RewriteSuggestionList, error) {
@@ -574,7 +708,7 @@ func (s *InvestigationsService) SuggestRewrite(ctx context.Context, payload *inv
 	}
 
 	findings := queryrunnerFindingsFromInvestigation(inv.Explain)
-	cands := queryrunner.SuggestRewritesForInvestigation(inv.SQL, findings, inv.PostgrestRequest != nil)
+	cands := queryrunner.SuggestRewritesForInvestigationWithTypes(ctx, inv.SQL, findings, inv.PostgrestRequest != nil, s.columnTypeResolverFor(inv.ConnectionID))
 	out := &investigations.RewriteSuggestionList{
 		Candidates: make([]*investigations.RewriteCandidate, 0, len(cands)),
 	}
@@ -800,7 +934,10 @@ func (s *InvestigationsService) RankCandidates(ctx context.Context, payload *inv
 	wrapper := inv.PostgrestRequest != nil
 	var scored []queryrunner.ScoredCandidate
 	skippedCandidates := 0
-	for _, rewrite := range queryrunner.SuggestRewritesForInvestigation(inv.SQL, findings, wrapper) {
+	// Explained rewrites, so an index the original query cannot use can be
+	// measured on the rewrite that makes it usable (see attributeIndexProjection).
+	var explainedRewrites []explainedRewrite
+	for _, rewrite := range queryrunner.SuggestRewritesForInvestigationWithTypes(ctx, inv.SQL, findings, wrapper, s.columnTypeResolverFor(inv.ConnectionID)) {
 		rewriteSQL, sqlErr := planSQL(rewrite.SQL, inv.Binds)
 		if sqlErr != nil {
 			skippedCandidates++
@@ -827,10 +964,10 @@ func (s *InvestigationsService) RankCandidates(ctx context.Context, payload *inv
 			}
 		}
 		scored = append(scored, queryrunner.ScoreSQLRewrite(rewrite, baselineMetrics, afterMetrics, improved))
+		explainedRewrites = append(explainedRewrites, explainedRewrite{sql: rewrite.SQL, planSQL: rewriteSQL, category: rewrite.Category, cost: afterMetrics.TotalCost})
 	}
 	for _, idxCand := range queryrunner.CollectIndexDDLCandidates(findings) {
-		proj := s.queriesSvc.ProjectIndexCost(ctx, &inv.ConnectionID, baseSQL, idxCand.DDL, baselineMetrics.TotalCost)
-		sc := queryrunner.ScoreIndexProjection(idxCand, proj)
+		sc := s.attributeIndexProjection(ctx, inv.ConnectionID, baseSQL, baselineMetrics.TotalCost, idxCand, explainedRewrites)
 		if wrapper && sc.NeedsPredicateRewrite {
 			sc.Rationale += " " + postgrestIndexNeedsRewriteNote
 		}
@@ -859,6 +996,71 @@ func (s *InvestigationsService) RankCandidates(ctx context.Context, payload *inv
 		out.Candidates = append(out.Candidates, scoredCandidateToAPI(c))
 	}
 	return out, nil
+}
+
+// explainedRewrite is a system rewrite whose plan was explained for ranking.
+type explainedRewrite struct {
+	sql      string // as suggested, with any $n placeholders (returned to the caller)
+	planSQL  string // with captured binds substituted (what EXPLAIN and hypopg plan)
+	category string
+	cost     float64
+}
+
+// indexBenefitEpsilon is the planner-cost change below which a hypothetical
+// index is treated as adding nothing.
+const indexBenefitEpsilon = 0.01
+
+// attributeIndexProjection projects an index DDL candidate with hypopg. A
+// context (the original query, or one explained rewrite) qualifies only when
+// the index itself lowers that context's planner cost. Among qualifying
+// contexts the one with the cheapest final plan is kept, and its cost is
+// reported against the common original baseline so every candidate ranks on
+// the same scale. When that context is a rewrite, the candidate carries the
+// rewrite's exact SQL: the index is recommended together with it, never on
+// the rewrite's own savings. An index that qualifies nowhere keeps its
+// projection on the original query, which ranking treats as no improvement.
+func (s *InvestigationsService) attributeIndexProjection(ctx context.Context, connectionID, baseSQL string, baselineCost float64, idx queryrunner.ScoredCandidate, rewrites []explainedRewrite) queryrunner.ScoredCandidate {
+	proj := s.queriesSvc.ProjectIndexCost(ctx, &connectionID, baseSQL, idx.DDL, baselineCost)
+	if proj.Method != queryrunner.IndexProjectionHypopg || !proj.Available {
+		return queryrunner.ScoreIndexProjection(idx, proj)
+	}
+	baseMarginal := proj.ProjectedCost - baselineCost
+	bestCost := math.Inf(1)
+	if baseMarginal < -indexBenefitEpsilon {
+		bestCost = proj.ProjectedCost
+	}
+	var enabling *explainedRewrite
+	var enabled queryrunner.IndexProjection
+	for i := range rewrites {
+		rw := &rewrites[i]
+		p := s.queriesSvc.ProjectIndexCost(ctx, &connectionID, rw.planSQL, idx.DDL, rw.cost)
+		if p.Method != queryrunner.IndexProjectionHypopg || !p.Available || p.ProjectedCost-rw.cost >= -indexBenefitEpsilon {
+			continue
+		}
+		if p.ProjectedCost < bestCost-indexBenefitEpsilon {
+			bestCost, enabling, enabled = p.ProjectedCost, rw, p
+		}
+	}
+	if enabling == nil {
+		sc := queryrunner.ScoreIndexProjection(idx, proj)
+		if baseMarginal >= -indexBenefitEpsilon && len(rewrites) > 0 {
+			sc.Rationale += " The hypothetical index lowers no planner cost, on the original query or on any generated rewrite."
+		}
+		return sc
+	}
+	marginal := enabled.ProjectedCost - enabling.cost
+	enabled.BaselineCost = baselineCost
+	enabled.CostDelta = enabled.ProjectedCost - baselineCost
+	sc := queryrunner.ScoreIndexProjection(idx, enabled)
+	sc.SQL = enabling.sql
+	// An index that also lowers the original query's cost does not depend on
+	// the rewrite; it is only cheapest paired with it. Say which.
+	lead := fmt.Sprintf("Requires the %s rewrite shown with it", enabling.category)
+	if baseMarginal < -indexBenefitEpsilon {
+		lead = fmt.Sprintf("Paired with the %s rewrite shown with it, which it does not require (the index also lowers the original query's cost)", enabling.category)
+	}
+	sc.Rationale += fmt.Sprintf(" %s: projected together, that is the cheapest plan with this index (rewrite alone %.2f, with this index %.2f, so the index adds %.2f; on the original query the index adds %.2f).", lead, enabling.cost, enabled.ProjectedCost, marginal, baseMarginal)
+	return sc
 }
 
 func scoredCandidateToAPI(c queryrunner.ScoredCandidate) *investigations.RankedCandidate {
