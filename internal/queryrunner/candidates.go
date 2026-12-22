@@ -35,6 +35,13 @@ type ScoredCandidate struct {
 	// NeedsPredicateRewrite: the index only helps once a function-wrapped
 	// predicate is rewritten onto the bare column.
 	NeedsPredicateRewrite bool
+	// Expression: the DDL indexes an expression (lower(email), payload->>'k').
+	// hypopg has no statistics for it, so its projection is priced with the
+	// planner's default selectivity and is shown but never ranked.
+	Expression bool
+	// Unbuildable: PostgreSQL would refuse this DDL (an index expression that
+	// is not IMMUTABLE), so it is not a candidate at all.
+	Unbuildable bool
 }
 
 // CollectIndexDDLCandidates returns unique CREATE/DROP index DDL suggestions
@@ -77,8 +84,10 @@ func CollectIndexDDLCandidates(findings []PlanFinding) []ScoredCandidate {
 			Category:         category,
 			Confidence:       f.Confidence,
 			ProjectionMethod: IndexProjectionNone,
+			Expression:       slices.Contains(f.IndexAdvice.Issues, "expression"),
 			NeedsPredicateRewrite: isFunctionWrapFinding(f) &&
-				slices.Contains(f.IndexAdvice.Issues, "no_covering_index"),
+				slices.Contains(f.IndexAdvice.Issues, "no_covering_index") &&
+				!slices.Contains(f.IndexAdvice.Issues, "expression"),
 		})
 	}
 	return out
@@ -99,6 +108,7 @@ func ScoreIndexProjection(base ScoredCandidate, proj IndexProjection) ScoredCand
 		rationale = strings.TrimSpace(rationale + " [hypopg_failure=" + proj.FailureReason + "]")
 	}
 	sc.Rationale = rationale
+	sc.Unbuildable = proj.FailureReason == IndexFailureNotImmutable
 	if !proj.Available {
 		sc.Rankable = false
 		if sc.ProjectionMethod == "" {
@@ -109,10 +119,15 @@ func ScoreIndexProjection(base ScoredCandidate, proj IndexProjection) ScoredCand
 	sc.TotalCost = proj.ProjectedCost
 	sc.CostDelta = proj.CostDelta
 	// Only planner-backed hypopg estimates participate in numeric ranking.
-	if proj.Method == IndexProjectionHypopg {
-		sc.Rankable = true
-	} else {
+	sc.Rankable = proj.Method == IndexProjectionHypopg
+	if sc.Rankable && sc.Expression {
+		// The planner has no statistics on a hypothetical index's expression
+		// and assumes a default share of matching rows (0.5% for =): the
+		// projection shows the planner would use the index, not what it saves.
+		// coalesce(status, '') = 'shipped' matches a fifth of a table and
+		// still projects as a large win, so it must not outrank a rewrite.
 		sc.Rankable = false
+		sc.Rationale += " Not ranked: the planner has no statistics on this expression until the index exists, so it prices the predicate with a default selectivity — build it on a replica and ANALYZE to measure the saving."
 	}
 	return sc
 }
@@ -226,6 +241,11 @@ func RankingRecommendation(ranked []ScoredCandidate, skipped int) string {
 	}
 	if testedRewrite {
 		return strings.TrimSpace("No improving candidate found — every tested rewrite scored equal to or worse than the baseline plan. Not recommended." + skippedNote)
+	}
+	for _, c := range ranked {
+		if c.Expression && c.ProjectionMethod == IndexProjectionHypopg && c.CostDelta < 0 {
+			return strings.TrimSpace("No ranked candidate — hypopg shows the planner would use the expression index, but its projected saving rests on default selectivity, so it is review-only until built on a replica and measured." + skippedNote)
+		}
 	}
 	return strings.TrimSpace("No planner-backed candidate to rank — the suggestions are review-only." + skippedNote)
 }

@@ -71,6 +71,17 @@ issue classification (`no_covering_index`, `already_covered`, `partial_coverage`
 suggest-only**: nothing executes it against your schema. If HypoPG is absent, index
 cost is still shown, but labelled a heuristic rather than a projected plan.
 
+When a scan filters on an expression over a column compared with a constant
+(`lower(email) = …`, `payload->>'k' = …`, `code::int = …`, `upper(name) LIKE 'AB%'`),
+a plain index on the column cannot serve it, so the advice is an expression index
+on the same expression (issue `expression`; `text_pattern_ops` for a `LIKE` prefix).
+HypoPG projects it, but the planner has no statistics on an expression until the
+index exists and falls back to a default selectivity, so the projection shows the
+planner would use the index, not how much it saves: expression indexes are
+**listed, never ranked**. An expression PostgreSQL cannot index (one that is not
+`IMMUTABLE`, such as `extract(epoch FROM timestamptz_col)`) is dropped rather than
+shown with a heuristic saving.
+
 ## Human review
 
 Every candidate (rewrite or index) is a proposal. Applying it (running the DDL,

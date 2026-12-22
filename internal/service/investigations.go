@@ -535,6 +535,11 @@ func redactExplainEvidence(exp *investigations.ExplainQueryResult) {
 		if f.IndexAdvice != nil && slices.ContainsFunc(f.IndexAdvice.RelatedColumns, func(c string) bool { return !planCols[c] }) {
 			f.IndexAdvice = nil
 		}
+		// An expression index quotes the predicate's expression, literals
+		// included (payload->>'key'), in its DDL and benefit text.
+		if f.IndexAdvice != nil && slices.Contains(f.IndexAdvice.Issues, "expression") {
+			f.IndexAdvice = nil
+		}
 	}
 	if exp.Diagnosis == nil {
 		return
@@ -968,6 +973,9 @@ func (s *InvestigationsService) RankCandidates(ctx context.Context, payload *inv
 	}
 	for _, idxCand := range queryrunner.CollectIndexDDLCandidates(findings) {
 		sc := s.attributeIndexProjection(ctx, inv.ConnectionID, baseSQL, baselineMetrics.TotalCost, idxCand, explainedRewrites)
+		if sc.Unbuildable {
+			continue
+		}
 		if wrapper && sc.NeedsPredicateRewrite {
 			sc.Rationale += " " + postgrestIndexNeedsRewriteNote
 		}

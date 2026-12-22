@@ -158,6 +158,8 @@ func (r *Runner) enrichExplainFindings(ctx context.Context, findings []PlanFindi
 	out := make([]PlanFinding, len(findings))
 	copy(out, findings)
 	drop := make([]bool, len(out))
+	var exprFindings []PlanFinding
+	exprDDL := map[string]bool{}
 	for i := range out {
 		if out[i].Relation == "" {
 			continue
@@ -180,6 +182,20 @@ func (r *Runner) enrichExplainFindings(ctx context.Context, findings []PlanFindi
 		out[i] = applyCatalogContext(out[i], st)
 		out[i].IndexAdvice = buildIndexAdvice(out[i], st)
 		out[i] = promoteIndexCandidateFinding(out[i])
+		noOp := func(col, typ string) bool {
+			return castIsNoOpInCatalog(ctx, pool, schema, out[i].Relation, col, typ)
+		}
+		// Every scanned partition yields the same parent-level DDL: keep one.
+		if ef, ok := expressionIndexFinding(out[i], st, noOp); ok && !exprDDL[ef.IndexAdvice.CandidateDDL] {
+			exprDDL[ef.IndexAdvice.CandidateDDL] = true
+			if a := out[i].IndexAdvice; a != nil && hasIndexIssue(a.Issues, "already_covered") && len(a.RelatedIndexes) > 0 {
+				a.PotentialBenefit = fmt.Sprintf(
+					"existing index %s is on the bare column(s) (%s), but the predicate wraps them in an expression that a plain index cannot serve — see the expression index candidate",
+					a.RelatedIndexes[0].Name, strings.Join(a.RelatedColumns, ", "),
+				)
+			}
+			exprFindings = append(exprFindings, ef)
+		}
 	}
 	if anyDropped(drop) {
 		kept := out[:0]
@@ -190,6 +206,7 @@ func (r *Runner) enrichExplainFindings(ctx context.Context, findings []PlanFindi
 		}
 		out = kept
 	}
+	out = append(out, exprFindings...)
 
 	// Beyond per-node enrichment, surface health issues with the *existing*
 	// indexes on every relation touched by this plan (duplicate prefixes,
@@ -361,6 +378,26 @@ func fetchIndexDefinitions(ctx context.Context, pool *pgxpool.Pool, schema, tabl
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+// castIsNoOpInCatalog reports whether casting schema.relation's column col to
+// typ is the same type or binary-coercible (castmethod 'b', e.g. varchar to
+// text): a cast EXPLAIN prints, as (col)::text, but that a plain index on col
+// still serves. Any lookup failure answers true, so no expression index is
+// drafted on a guess.
+func castIsNoOpInCatalog(ctx context.Context, pool *pgxpool.Pool, schema, relation, col, typ string) bool {
+	if pool == nil || typ == "" {
+		return true
+	}
+	var noOp *bool
+	err := pool.QueryRow(ctx, `
+		SELECT a.atttypid = t.oid OR EXISTS (
+		         SELECT 1 FROM pg_catalog.pg_cast c
+		         WHERE c.castsource = a.atttypid AND c.casttarget = t.oid AND c.castmethod = 'b')
+		FROM pg_catalog.pg_attribute a, (SELECT pg_catalog.to_regtype($3)::oid AS oid) t
+		WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attname = $2 AND a.attnum > 0 AND NOT a.attisdropped
+	`, pgx.Identifier{schema, relation}.Sanitize(), col, typ).Scan(&noOp)
+	return err != nil || noOp == nil || *noOp
 }
 
 // partitionPruningAlreadyWorked reports whether a CategoryPartitionPruning
