@@ -31,6 +31,9 @@ type rewriteCtx struct {
 	// relation matching one is the CTE, not a catalog table, so its column
 	// type is unknowable here. Copied on write (see withCTEs).
 	cteNames map[string]bool
+	// negated is set under an odd number of NOTs, where a predicate that is NULL
+	// instead of FALSE flips from filtering a row out to keeping it.
+	negated bool
 }
 
 // withCTEs returns rc with ctes' names added to the visible set, leaving rc's

@@ -139,9 +139,13 @@ func tryRewriteInSubLink(sl *pg_query.SubLink, outerAlias string, notIn bool) (*
 	// drop it from the correlation's equality and change what the comparison
 	// means: EXISTS (... WHERE i.id = o.id) is not IN (SELECT i.id::int ...)
 	// when the cast narrows or rounds the value.
-	innerCol := qualifyColumnRef(target, innerAlias)
-	if innerCol == nil || innerCol.GetColumnRef() == nil {
-		innerCol = target
+	// The column stays as written: the subquery's WHERE has the same scope as
+	// its target list, so it resolves exactly as it did there. Qualifying it
+	// with the inner alias breaks a column the inner table does not have, which
+	// PostgreSQL resolves to the outer row (IN (SELECT outer_col FROM inner)).
+	innerCol := cloneColumnRef(target)
+	if innerCol == nil {
+		return nil, false
 	}
 	outerCol := qualifyColumnRef(sl.Testexpr, outerAlias)
 	eq := cmpExpr("=", innerCol, outerCol)
