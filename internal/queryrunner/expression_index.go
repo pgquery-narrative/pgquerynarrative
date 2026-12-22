@@ -20,6 +20,7 @@ const maxExpressionIndexKeys = 3
 type exprIndexKey struct {
 	expr     *pg_query.Node // unqualified column references
 	text     string         // expr deparsed, for dedup and matching existing indexes
+	pred     string         // every conjunct on expr, unqualified: what the index serves
 	cols     []string
 	equality bool
 	pattern  bool // LIKE prefix: needs text_pattern_ops under a non-C collation
@@ -60,10 +61,11 @@ func expressionIndexFinding(f PlanFinding, st tableCatalogStats, noOp castIsNoOp
 		return PlanFinding{}, false
 	}
 
-	var cols, exprs []string
+	var cols, exprs, preds []string
 	seen := map[string]bool{}
 	for _, k := range keys {
 		exprs = append(exprs, k.text)
+		preds = append(preds, k.pred)
 		for _, c := range k.cols {
 			if !seen[c] {
 				seen[c] = true
@@ -100,8 +102,10 @@ func expressionIndexFinding(f PlanFinding, st tableCatalogStats, noOp castIsNoOp
 		Confidence:    "medium",
 		// Columns only: the expression can quote a literal (payload->>'key'),
 		// and Message survives SQL redaction while IndexAdvice does not.
-		Message:        fmt.Sprintf("Sequential scan on %s filters on an expression over (%s) that no index covers", relationOrNode(f.NodeType, f.Schema, f.Relation), strings.Join(cols, ", ")),
-		Evidence:       []string{"expression_index_candidate"},
+		Message: fmt.Sprintf("Sequential scan on %s filters on an expression over (%s) that no index covers", relationOrNode(f.NodeType, f.Schema, f.Relation), strings.Join(cols, ", ")),
+		// Filter= is the predicate the index serves, which ranking measures
+		// (see Runner.MeasureExpressionSelectivity). Redaction drops it.
+		Evidence:       []string{"expression_index_candidate", "Filter=" + strings.Join(preds, " AND ")},
 		RelatedColumns: cols,
 		IndexAdvice:    advice,
 	}, true
@@ -123,8 +127,14 @@ func expressionIndexKeys(filter, alias string, noOp castIsNoOp) []exprIndexKey {
 	}
 	var eq, other []exprIndexKey
 	seen := map[string]bool{}
+	// Every conjunct on a key's expression is an index condition, such as
+	// both bounds of a range, so each key's predicate holds all of them.
+	preds := map[string][]string{}
 	for _, c := range andConjuncts(sel.GetWhereClause()) {
 		k, ok := conjunctIndexKey(c, alias, noOp)
+		if ok {
+			preds[k.text] = append(preds[k.text], k.pred)
+		}
 		if !ok || seen[k.text] {
 			continue
 		}
@@ -141,6 +151,9 @@ func expressionIndexKeys(filter, alias string, noOp castIsNoOp) []exprIndexKey {
 	}
 	if len(other) > 0 && len(keys) < maxExpressionIndexKeys {
 		keys = append(keys, other[0])
+	}
+	for i := range keys {
+		keys[i].pred = strings.Join(preds[keys[i].text], " AND ")
 	}
 	return keys
 }
@@ -210,7 +223,20 @@ func conjunctIndexKey(n *pg_query.Node, alias string, noOp castIsNoOp) (exprInde
 	if !ok {
 		return exprIndexKey{}, false
 	}
-	k.expr, k.text, k.cols = stripped, text, cols
+	conj, ok := proto.Clone(n).(*pg_query.Node)
+	if !ok {
+		return exprIndexKey{}, false
+	}
+	if expr == l {
+		conj.GetAExpr().Lexpr = stripped
+	} else {
+		conj.GetAExpr().Rexpr = stripped
+	}
+	pred, ok := deparseExpr(conj)
+	if !ok {
+		return exprIndexKey{}, false
+	}
+	k.expr, k.text, k.cols, k.pred = stripped, text, cols, pred
 	return k, true
 }
 

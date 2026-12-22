@@ -335,6 +335,24 @@ func (s *QueriesService) ProjectIndexCost(ctx context.Context, connectionID *str
 	return runner.ProjectIndexCost(ctx, sql, candidateDDL, baselineCost)
 }
 
+// MeasureExpressionSelectivity counts the rows an expression index's predicate
+// matches against the planner's estimate (see queryrunner). It executes the
+// predicate, so it is authorized like EXPLAIN ANALYZE.
+func (s *QueriesService) MeasureExpressionSelectivity(ctx context.Context, connectionID *string, schema, relation, predicate string) (queryrunner.ExpressionSelectivity, error) {
+	connID, err := s.connectionResolver.resolveConnectionID(connectionID)
+	if err != nil {
+		return queryrunner.ExpressionSelectivity{}, err
+	}
+	if err := checkConnectionAccess(ctx, s.authz, connID, auth.ActionAnalyze); err != nil {
+		return queryrunner.ExpressionSelectivity{}, err
+	}
+	runner, err := s.connectionResolver.runnerFor(connectionID)
+	if err != nil || runner == nil {
+		return queryrunner.ExpressionSelectivity{}, fmt.Errorf("no runner for connection")
+	}
+	return runner.MeasureExpressionSelectivity(ctx, schema, relation, predicate)
+}
+
 // StatStatements returns top queries from pg_stat_statements for observability.
 func (s *QueriesService) StatStatements(ctx context.Context, payload *queries.StatStatementsPayload) (*queries.StatStatementsResult, error) {
 	if !s.statStatementsEnabled {

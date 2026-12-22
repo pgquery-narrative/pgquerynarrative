@@ -37,8 +37,14 @@ type ScoredCandidate struct {
 	NeedsPredicateRewrite bool
 	// Expression: the DDL indexes an expression (lower(email), payload->>'k').
 	// hypopg has no statistics for it, so its projection is priced with the
-	// planner's default selectivity and is shown but never ranked.
+	// planner's default selectivity: it is ranked only once Selectivity shows
+	// that selectivity does not undercount the matching rows.
 	Expression bool
+	// Schema, Relation and Predicate locate what an expression index serves:
+	// the scanned relation and the conjuncts the index would answer.
+	Schema, Relation, Predicate string
+	// Selectivity is set when Predicate was measured (ranking with ANALYZE).
+	Selectivity *ExpressionSelectivity
 	// Unbuildable: PostgreSQL would refuse this DDL (an index expression that
 	// is not IMMUTABLE), so it is not a candidate at all.
 	Unbuildable bool
@@ -76,6 +82,15 @@ func CollectIndexDDLCandidates(findings []PlanFinding) []ScoredCandidate {
 		if f.Category == CategoryIndexHealth {
 			category = CategoryIndexHealth
 		}
+		expression := slices.Contains(f.IndexAdvice.Issues, "expression")
+		var predicate string
+		if expression {
+			for _, e := range f.Evidence {
+				if p, ok := strings.CutPrefix(e, "Filter="); ok {
+					predicate = p
+				}
+			}
+		}
 		out = append(out, ScoredCandidate{
 			Kind:             CandidateKindIndexDDL,
 			Rankable:         false,
@@ -84,7 +99,10 @@ func CollectIndexDDLCandidates(findings []PlanFinding) []ScoredCandidate {
 			Category:         category,
 			Confidence:       f.Confidence,
 			ProjectionMethod: IndexProjectionNone,
-			Expression:       slices.Contains(f.IndexAdvice.Issues, "expression"),
+			Expression:       expression,
+			Schema:           f.Schema,
+			Relation:         f.Relation,
+			Predicate:        predicate,
 			NeedsPredicateRewrite: isFunctionWrapFinding(f) &&
 				slices.Contains(f.IndexAdvice.Issues, "no_covering_index") &&
 				!slices.Contains(f.IndexAdvice.Issues, "expression"),
@@ -122,12 +140,23 @@ func ScoreIndexProjection(base ScoredCandidate, proj IndexProjection) ScoredCand
 	sc.Rankable = proj.Method == IndexProjectionHypopg
 	if sc.Rankable && sc.Expression {
 		// The planner has no statistics on a hypothetical index's expression
-		// and assumes a default share of matching rows (0.5% for =): the
-		// projection shows the planner would use the index, not what it saves.
+		// and assumes a default share of matching rows (0.5% for =).
 		// coalesce(status, '') = 'shipped' matches a fifth of a table and
-		// still projects as a large win, so it must not outrank a rewrite.
-		sc.Rankable = false
-		sc.Rationale += " Not ranked: the planner has no statistics on this expression until the index exists, so it prices the predicate with a default selectivity — build it on a replica and ANALYZE to measure the saving."
+		// still projects as a large win, so the projection is ranked only
+		// when a measurement shows no more rows match than were assumed.
+		sel := sc.Selectivity
+		switch {
+		case sel == nil:
+			sc.Rankable = false
+			sc.Rationale += " Not ranked: the planner has no statistics on this expression until the index exists, so it prices the predicate with a default selectivity. Rank with ANALYZE to count the rows that match, or build it on a replica and ANALYZE to measure the saving."
+		case sel.Conservative() && sc.CostDelta < 0:
+			sc.Rationale += fmt.Sprintf(" Ranked on a measured bound: %s rows match the indexed predicate and the planner, with no statistics on the expression, assumed %s, so the real plan with this index costs at most this projection.", formatRowCount(sel.MatchedRows), formatRowCount(int64(sel.AssumedRows)))
+		case sel.Conservative():
+			sc.Rationale += fmt.Sprintf(" Measured: %s rows match the indexed predicate and the planner, with no statistics on the expression, assumed %s, so this projection of no saving understates the index: build it on a replica and ANALYZE to measure the saving.", formatRowCount(sel.MatchedRows), formatRowCount(int64(sel.AssumedRows)))
+		default:
+			sc.Rankable = false
+			sc.Rationale += fmt.Sprintf(" Not ranked: more than %s rows match the indexed predicate, which the planner, with no statistics on the expression, priced at %s, so this projection overstates the saving.", formatRowCount(int64(sel.AssumedRows)), formatRowCount(int64(sel.AssumedRows)))
+		}
 	}
 	return sc
 }
@@ -244,7 +273,10 @@ func RankingRecommendation(ranked []ScoredCandidate, skipped int) string {
 	}
 	for _, c := range ranked {
 		if c.Expression && c.ProjectionMethod == IndexProjectionHypopg && c.CostDelta < 0 {
-			return strings.TrimSpace("No ranked candidate — hypopg shows the planner would use the expression index, but its projected saving rests on default selectivity, so it is review-only until built on a replica and measured." + skippedNote)
+			if c.Selectivity != nil {
+				return strings.TrimSpace("No ranked candidate — hypopg shows the planner would use the expression index, but more rows match its predicate than the planner assumed, so the projected saving is overstated: build it on a replica and measure." + skippedNote)
+			}
+			return strings.TrimSpace("No ranked candidate — hypopg shows the planner would use the expression index, but its projected saving rests on default selectivity, so it is review-only. Rank with ANALYZE to count the rows its predicate matches." + skippedNote)
 		}
 	}
 	return strings.TrimSpace("No planner-backed candidate to rank — the suggestions are review-only." + skippedNote)

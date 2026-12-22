@@ -191,9 +191,9 @@ func rankIndexContexts(t *testing.T, ctx context.Context, runner *queryrunner.Ru
 	return out
 }
 
-func newRankService(t *testing.T, pool *pgxpool.Pool, ctx context.Context, schema string) (*service.InvestigationsService, *queryrunner.Runner, context.Context) {
+func newRankService(t *testing.T, pool *pgxpool.Pool, ctx context.Context, schema string, opts ...queryrunner.RunnerOption) (*service.InvestigationsService, *queryrunner.Runner, context.Context) {
 	t.Helper()
-	runner := queryrunner.NewRunner(pool, queryrunner.NewValidator([]string{schema}, 10000), 1000, 30*time.Second)
+	runner := queryrunner.NewRunner(pool, queryrunner.NewValidator([]string{schema}, 10000), 1000, 30*time.Second, opts...)
 	appDB := db.NewOrgScoped(pool)
 	qs := service.NewQueriesService(pool, appDB, runner, config.MetricsConfig{})
 	svc := service.NewInvestigationsService(appDB, qs, service.NewReportsService(pool, appDB, runner, noopLLM{}, config.MetricsConfig{}))
