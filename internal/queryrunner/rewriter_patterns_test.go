@@ -555,3 +555,41 @@ func TestSuggestRewrites_DateTruncUnsupportedUnitNotRewritten(t *testing.T) {
 		}
 	}
 }
+
+// date(col) is the same coercion as col::date (PostgreSQL implements the cast
+// with that function), so every cast_date path must rewrite it identically.
+func TestSuggestRewrites_DateFunctionMatchesCast(t *testing.T) {
+	for _, tc := range []struct{ fn, cast string }{
+		{`date(created_at) = '2024-03-01'`, `created_at::date = '2024-03-01'`},
+		{`pg_catalog.date(created_at) = '2024-03-01'`, `created_at::date = '2024-03-01'`},
+		{`DATE(created_at) BETWEEN '2024-03-01' AND '2024-03-05'`, `created_at::date BETWEEN '2024-03-01' AND '2024-03-05'`},
+		{`date(o.created_at) >= '2024-03-01'`, `o.created_at::date >= '2024-03-01'`},
+		{`date(created_at) < DATE '2024-03-01'`, `created_at::date < DATE '2024-03-01'`},
+		{`date(created_at) = $1`, `created_at::date = $1`},
+		{`date(created_at) BETWEEN $1 AND $2`, `created_at::date BETWEEN $1 AND $2`},
+	} {
+		want := mustFindCategory(t, SuggestRewrites(`SELECT id FROM w.orders o WHERE `+tc.cast, nil), "function_wrap")
+		got := mustFindCategory(t, SuggestRewrites(`SELECT id FROM w.orders o WHERE `+tc.fn, nil), "function_wrap")
+		if got.SQL != want.SQL {
+			t.Errorf("%s\n  got:  %s\n  want: %s", tc.fn, got.SQL, want.SQL)
+		}
+	}
+}
+
+func TestSuggestRewrites_DateFunctionDeclined(t *testing.T) {
+	for _, pred := range []string{
+		`myschema.date(created_at) = '2024-03-01'`,            // user function, unknown semantics
+		`date(created_at + interval '1 hour') = '2024-03-01'`, // not a bare column
+		`date(created_at AT TIME ZONE 'UTC') = '2024-03-01'`,  // not a bare column
+		`date(created_at, 'x') = '2024-03-01'`,                // not the one-argument coercion
+		`date(DISTINCT created_at) = '2024-03-01'`,            // aggregate decoration
+		`date(created_at) OVER () = '2024-03-01'`,             // window call
+		`date(created_at) = '2024-03-01 10:00'`,               // not day-aligned
+	} {
+		for _, c := range SuggestRewrites(`SELECT id FROM w.orders WHERE `+pred, nil) {
+			if c.Category == "function_wrap" {
+				t.Errorf("%s: unexpected rewrite %s", pred, c.SQL)
+			}
+		}
+	}
+}
