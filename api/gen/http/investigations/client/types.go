@@ -831,7 +831,8 @@ type RankedCandidateResponseBody struct {
 	Rank *int32 `form:"rank,omitempty" json:"rank,omitempty" xml:"rank,omitempty"`
 	// True when dry-EXPLAIN or projected index metrics are available for ranking
 	Rankable *bool `form:"rankable,omitempty" json:"rankable,omitempty" xml:"rankable,omitempty"`
-	// Candidate rewrite SQL (sql_rewrite)
+	// Candidate rewrite SQL (sql_rewrite). For index_ddl, the exact rewrite the
+	// index was projected together with; its cost assumes both are applied
 	SQL *string `form:"sql,omitempty" json:"sql,omitempty" xml:"sql,omitempty"`
 	// Candidate DDL for expert review (index_ddl); never auto-applied
 	Ddl *string `form:"ddl,omitempty" json:"ddl,omitempty" xml:"ddl,omitempty"`

@@ -473,3 +473,85 @@ func mustFindCategory(t *testing.T, cands []RewriteCandidate, category string) R
 	t.Fatalf("expected category %q in %#v", category, cands)
 	return RewriteCandidate{}
 }
+
+// NOT (COALESCE(v, d) = c) keeps the NULL rows; NOT (v = c) drops them, because
+// v = c is NULL there, not FALSE. Only the matching-default form is exact under NOT.
+func TestSuggestRewrites_CoalesceUnderNot(t *testing.T) {
+	for _, sql := range []string{
+		`SELECT 1 FROM demo.sales WHERE NOT (COALESCE(region, 'Unknown') = 'North')`,
+		`SELECT 1 FROM demo.sales WHERE quantity > 1 AND NOT (COALESCE(region, 'Unknown') = 'North' OR quantity = 2)`,
+	} {
+		for _, c := range SuggestRewrites(sql, nil) {
+			if c.Category == "coalesce_unwrap" {
+				t.Fatalf("%s: dropping COALESCE under NOT keeps a NULL row out that the original returns: %s", sql, c.SQL)
+			}
+		}
+	}
+	// Two NOTs cancel, and the matching-default form is exact either way.
+	for _, sql := range []string{
+		`SELECT 1 FROM demo.sales WHERE NOT (NOT (COALESCE(region, 'Unknown') = 'North'))`,
+		`SELECT 1 FROM demo.sales WHERE NOT (COALESCE(region, 'North') = 'North')`,
+	} {
+		mustFindCategory(t, SuggestRewrites(sql, nil), "coalesce_unwrap")
+	}
+}
+
+// An hour or minute boundary written as a date loses its time: the bounds must
+// stay timestamps, or `= '2025-06-15'` becomes the empty range [d, d).
+func TestSuggestRewrites_DateTruncSubDayUnitWithDateLiteral(t *testing.T) {
+	cases := []struct{ sql, want string }{
+		{`SELECT 1 FROM demo.sales WHERE date_trunc('hour', ts) = '2025-06-15'`, `ts >= '2025-06-15'::date AND ts < '2025-06-15 01:00:00'::"timestamp"`},
+		{`SELECT 1 FROM demo.sales WHERE date_trunc('minute', ts) = '2025-06-15'::date`, `ts >= '2025-06-15'::date AND ts < '2025-06-15 00:01:00'::"timestamp"`},
+		{`SELECT 1 FROM demo.sales WHERE date_trunc('hour', ts) > '2025-06-15'`, `ts >= '2025-06-15 01:00:00'::"timestamp"`},
+		{`SELECT 1 FROM demo.sales WHERE date_trunc('hour', ts) <= '2025-06-15'`, `ts < '2025-06-15 01:00:00'::"timestamp"`},
+	}
+	for _, tc := range cases {
+		c := mustFindCategory(t, SuggestRewrites(tc.sql, nil), "function_wrap")
+		if got := normalizeSQL(c.SQL); !strings.Contains(got, normalizeSQL(tc.want)) {
+			t.Fatalf("%s:\n got  %s\n want %s", tc.sql, c.SQL, tc.want)
+		}
+	}
+}
+
+// The three-argument form truncates in its own zone; a rewrite that drops the
+// zone moves every boundary by the session's offset from it.
+func TestSuggestRewrites_DateTruncWithZoneNotRewritten(t *testing.T) {
+	for _, sql := range []string{
+		`SELECT 1 FROM demo.sales WHERE date_trunc('day', ts, 'Asia/Tokyo') = '2025-06-15'`,
+		`SELECT 1 FROM demo.sales WHERE date_trunc('day', ts, 'Asia/Tokyo') >= '2025-06-15'`,
+		`SELECT 1 FROM demo.sales WHERE date_trunc('day', ts, 'Asia/Tokyo') BETWEEN '2025-06-01' AND '2025-06-15'`,
+		`SELECT 1 FROM demo.sales WHERE date_trunc('day', ts, $1) = $2`,
+	} {
+		if cands := SuggestRewrites(sql, nil); len(cands) != 0 {
+			t.Fatalf("%s: rewritten without its zone: %s", sql, cands[0].SQL)
+		}
+	}
+}
+
+// A subquery column the inner table lacks resolves to the outer row. Qualifying
+// it with the inner alias turned a valid query into `column e.i does not exist`.
+func TestSuggestRewrites_InToExistsKeepsSubqueryColumnScope(t *testing.T) {
+	for _, tc := range []struct{ sql, category, want string }{
+		{`SELECT id FROM d.t WHERE i IN (SELECT i FROM d.e)`, "in_to_exists", "where i = t.i"},
+		{`SELECT id FROM d.t WHERE i NOT IN (SELECT i FROM d.e)`, "not_in_to_exists", "where i = t.i or i is null or t.i is null"},
+		{`SELECT id FROM d.t WHERE i IN (SELECT e.v FROM d.e)`, "in_to_exists", "where e.v = t.i"},
+	} {
+		c := mustFindCategory(t, SuggestRewrites(tc.sql, nil), tc.category)
+		if got := normalizeSQL(c.SQL); !strings.Contains(got, tc.want) {
+			t.Fatalf("%s:\n got  %s\n want %s", tc.sql, c.SQL, tc.want)
+		}
+	}
+}
+
+// Units without a known period (rangeEnd) used to fall through to placeholder
+// bounds: date_trunc('milliseconds', ts) <= '2025-06-15' became ts < '2025-06-16'.
+func TestSuggestRewrites_DateTruncUnsupportedUnitNotRewritten(t *testing.T) {
+	for _, unit := range []string{"milliseconds", "microseconds", "decade", "century", "millennium"} {
+		for _, pred := range []string{"= '2025-06-15'", ">= '2025-06-15'", "> '2025-06-15'", "<= '2025-06-15'", "< '2025-06-15 00:00:00.5'", "BETWEEN '2025-06-01' AND '2025-06-15'"} {
+			sql := "SELECT 1 FROM demo.sales WHERE date_trunc('" + unit + "', ts) " + pred
+			if cands := SuggestRewrites(sql, nil); len(cands) != 0 {
+				t.Fatalf("%s: rewritten with a unit the rewriter cannot bound: %s", sql, cands[0].SQL)
+			}
+		}
+	}
+}

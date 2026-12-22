@@ -48,7 +48,11 @@ func tryRewriteToCharEquality(ae *pg_query.A_Expr) (*pg_query.Node, dateTruncRew
 	return rangeOnColumn(colNode, start, end, unit, "to_char")
 }
 
-func tryRewriteCoalesceEquality(ae *pg_query.A_Expr) (*pg_query.Node, dateTruncRewrite, bool) {
+// COALESCE(col, d) = c with d <> c becomes col = c, which is NULL rather than
+// FALSE for a NULL col. WHERE treats the two alike, but NOT does not:
+// NOT (COALESCE(v, 0) = 3) keeps NULL rows and NOT (v = 3) drops them. Under
+// negation only the d = c form, which is exact for NULL too, is rewritten.
+func tryRewriteCoalesceEquality(ae *pg_query.A_Expr, negated bool) (*pg_query.Node, dateTruncRewrite, bool) {
 	if ae == nil || ae.Kind != pg_query.A_Expr_Kind_AEXPR_OP || !aExprOpIs(ae, "=") {
 		return nil, dateTruncRewrite{}, false
 	}
@@ -68,6 +72,8 @@ func tryRewriteCoalesceEquality(ae *pg_query.A_Expr) (*pg_query.Node, dateTruncR
 	var replacement *pg_query.Node
 	if constEqual(defNode, constNode) {
 		replacement = orExpr(eq, nullTest(cloneColumnRef(colNode), true))
+	} else if negated {
+		return nil, dateTruncRewrite{}, false
 	} else {
 		replacement = eq
 	}
@@ -370,7 +376,7 @@ func splitDateTruncFunc(n *pg_query.Node) (unit string, col *pg_query.Node, ok b
 		return "", nil, false
 	}
 	unit, ok = stringConstValue(fc.Args[0])
-	if !ok || unit == "" {
+	if !ok || !supportedTruncUnit(unit) {
 		return "", nil, false
 	}
 	col = unwrapColumnRefNode(fc.Args[1])
@@ -378,6 +384,15 @@ func splitDateTruncFunc(n *pg_query.Node) (unit string, col *pg_query.Node, ok b
 		return "", nil, false
 	}
 	return strings.ToLower(unit), col, true
+}
+
+// supportedTruncUnit reports whether rangeEnd knows the unit's period. The
+// inequality bounds fall back to placeholders (the bound itself, or a day past
+// it) for any other unit, so milliseconds, decade and the rest must be declined
+// before a bound is computed.
+func supportedTruncUnit(unit string) bool {
+	_, ok := rangeEnd(time.Time{}, unit)
+	return ok
 }
 
 func splitDateTruncCompare(a, b *pg_query.Node) (unit string, col, constNode *pg_query.Node, ok bool) {

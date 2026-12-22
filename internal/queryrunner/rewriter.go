@@ -362,7 +362,7 @@ func rewriteFunctionWrapInExpr(rc rewriteCtx, sel *pg_query.SelectStmt, node *pg
 			*out = append(*out, info)
 			return replacement, 1
 		}
-		if replacement, info, ok := tryRewriteCoalesceEquality(ae); ok {
+		if replacement, info, ok := tryRewriteCoalesceEquality(ae, rc.negated); ok {
 			*out = append(*out, info)
 			return replacement, 1
 		}
@@ -403,8 +403,12 @@ func rewriteFunctionWrapInExpr(rc rewriteCtx, sel *pg_query.SelectStmt, node *pg
 		total := 0
 		args := make([]*pg_query.Node, len(be.Args))
 		changed := false
+		child := rc
+		if be.Boolop == pg_query.BoolExprType_NOT_EXPR {
+			child.negated = !rc.negated
+		}
 		for i, arg := range be.Args {
-			rewritten, n := rewriteFunctionWrapInExpr(rc, sel, arg, out)
+			rewritten, n := rewriteFunctionWrapInExpr(child, sel, arg, out)
 			total += n
 			if n > 0 && rewritten != nil {
 				args[i] = rewritten
@@ -560,7 +564,7 @@ func splitDateTruncEquality(a, b *pg_query.Node) (unit string, col, constNode *p
 		return "", nil, nil, false
 	}
 	unit, ok = stringConstValue(fc.Args[0])
-	if !ok || unit == "" {
+	if !ok || !supportedTruncUnit(unit) {
 		return "", nil, nil, false
 	}
 	col = unwrapColumnRefNode(fc.Args[1])
@@ -587,8 +591,11 @@ func unwrapFuncCall(n *pg_query.Node) *pg_query.FuncCall {
 	return nil
 }
 
+// isDateTruncFunc matches the two-argument form only. date_trunc(unit, col, zone)
+// truncates in zone, not the session TimeZone, so bounds computed without the
+// zone would cut every period at the wrong instant.
 func isDateTruncFunc(fc *pg_query.FuncCall) bool {
-	if fc == nil || len(fc.Funcname) == 0 {
+	if fc == nil || len(fc.Funcname) == 0 || len(fc.Args) != 2 {
 		return false
 	}
 	// Funcname may be ["pg_catalog","date_trunc"] or ["date_trunc"].
@@ -846,7 +853,10 @@ func temporalLiteralNode(t time.Time, typ temporalType, unit string) *pg_query.N
 	useDate := typ == temporalDate || normalizeTruncUnit(unit) == "year" ||
 		normalizeTruncUnit(unit) == "quarter" || normalizeTruncUnit(unit) == "month" ||
 		normalizeTruncUnit(unit) == "week" || normalizeTruncUnit(unit) == "day"
-	if useDate && typ != temporalTimestamp {
+	// A date literal cannot carry the time of an hour or minute boundary: printed
+	// as a date it collapses onto midnight, so `= '2025-06-15'` at unit hour would
+	// become the empty range [2025-06-15, 2025-06-15).
+	if useDate && typ != temporalTimestamp && t.Equal(truncateTime(t, "day")) {
 		s := t.Format("2006-01-02")
 		return &pg_query.Node{Node: &pg_query.Node_TypeCast{TypeCast: &pg_query.TypeCast{
 			Arg: aConstString(s),

@@ -120,6 +120,11 @@ the error names their backend PIDs so you can keep one. The excerpt is at most
   record (`log_min_duration_statement=0`) or the error context
   (`log_parameter_max_length_on_error=-1`). The investigation records the error;
   replays use the product's own timeout, so the statement can still be measured.
+  When a parallel plan fails, its workers can log the same statement under
+  their own PIDs. Only csvlog and jsonlog (PostgreSQL 13+) prove those records
+  came from parallel workers, through their `backend_type`; in stderr any
+  session can log the same text, so such an excerpt is refused as several
+  requests. Capture csvlog or jsonlog for those.
 - **Slow-query-only logs** (a threshold above the session-context statement's
   duration) import with the session context marked as not logged: method,
   endpoint and role are then unknown.
