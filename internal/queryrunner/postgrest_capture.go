@@ -122,10 +122,18 @@ type logStatement struct {
 	// at the moment this statement was appended — this statement's own
 	// transaction ownership, used the same way paramSet.txnEpoch is.
 	txnEpoch int
+	// worker: the record that logged this statement has csvlog/jsonlog
+	// backend_type "parallel worker". It is the record's own property, never
+	// its PID's: PIDs are reused, so a PID that was a worker earlier in the
+	// excerpt can belong to a client backend later.
+	worker bool
 }
 
 type logRecord struct {
 	pid, queryID, severity, msg string
+	// backend is csvlog/jsonlog's backend_type ("" for stderr, which cannot
+	// prove it: %b and the client-set %a are indistinguishable there).
+	backend string
 }
 
 // ParsePostgRESTLog extracts the single PostgREST read request in a PostgreSQL
@@ -164,7 +172,11 @@ func ParsePostgRESTLog(log string) (*PostgRESTCapture, error) {
 				pids = append(pids, stmts[i].pid)
 			}
 		}
-		return nil, fmt.Errorf("log excerpt holds %d PostgREST read requests (backend PIDs %s); include exactly one: keep one backend's lines (its [PID]) from one request's BEGIN to COMMIT", len(mainIdx), strings.Join(pids, ", "))
+		hint := ""
+		if !slices.ContainsFunc(recs, func(r logRecord) bool { return r.backend != "" }) {
+			hint = ". If the extra backends are parallel workers echoing a failed request, this log format cannot prove it; capture csvlog or jsonlog (PostgreSQL 13+), whose backend_type identifies workers"
+		}
+		return nil, fmt.Errorf("log excerpt holds %d PostgREST read requests (backend PIDs %s); include exactly one: keep one backend's lines (its [PID]) from one request's BEGIN to COMMIT%s", len(mainIdx), strings.Join(pids, ", "), hint)
 	}
 	main := stmts[mainIdx[0]]
 	if _, _, ok := parseSingleSelect(main.sql); !ok {
@@ -208,7 +220,7 @@ func ParsePostgRESTLog(log string) (*PostgRESTCapture, error) {
 	switch {
 	case n == 0 && !main.ps.present:
 	case !main.ps.present && main.failure != "":
-		return nil, fmt.Errorf("the failed request statement's parameters are not in the log; set log_parameter_max_length_on_error=-1, or log_min_duration_statement=0 (which logs them at bind)")
+		return nil, fmt.Errorf("the failed request statement's parameters are not in the log; set log_parameter_max_length_on_error=-1, or log_min_duration_statement=0 (which logs them at bind). If these are already enabled, the request may have timed out before binding; this excerpt cannot be replayed without its parameter values")
 	case !main.ps.present:
 		return nil, fmt.Errorf("log has no parameters for the request statement; set log_parameter_max_length=-1")
 	case main.ps.err != nil:
@@ -296,19 +308,21 @@ func readJSONLog(log string) ([]logRecord, error) {
 			Detail    string      `json:"detail"`
 			Context   string      `json:"context"`
 			Statement string      `json:"statement"`
+			Backend   string      `json:"backend_type"`
 		}
 		dec := json.NewDecoder(strings.NewReader(line))
 		dec.UseNumber()
 		if err := dec.Decode(&e); err != nil || e.PID == "" || e.Severity == "" {
 			return nil, fmt.Errorf("unsupported jsonlog line; include complete one-object-per-line jsonlog records")
 		}
-		recs = append(recs, structuredRecords(e.PID.String(), e.QueryID.String(), e.Severity, e.Message, e.Detail, e.Context, e.Statement)...)
+		recs = append(recs, structuredRecords(e.PID.String(), e.QueryID.String(), e.Severity, e.Message, e.Detail, e.Context, e.Statement, e.Backend)...)
 	}
 	return recs, nil
 }
 
 // readCSVLog reads csvlog columns process_id(3), error_severity(11),
-// message(13), detail(14), context(18), query(19) and query_id(25, PG14+).
+// message(13), detail(14), context(18), query(19), backend_type(23, PG13+)
+// and query_id(25, PG14+).
 func readCSVLog(log string) ([]logRecord, error) {
 	r := csv.NewReader(strings.NewReader(log))
 	r.FieldsPerRecord = -1
@@ -325,18 +339,22 @@ func readCSVLog(log string) ([]logRecord, error) {
 		if len(f) >= 26 {
 			qid = f[25]
 		}
-		recs = append(recs, structuredRecords(f[3], qid, f[11], f[13], f[14], f[18], f[19])...)
+		var backend string
+		if len(f) >= 24 {
+			backend = f[23]
+		}
+		recs = append(recs, structuredRecords(f[3], qid, f[11], f[13], f[14], f[18], f[19], backend)...)
 	}
 }
 
-func structuredRecords(pid, qid, severity, msg, detail, context, statement string) []logRecord {
+func structuredRecords(pid, qid, severity, msg, detail, context, statement, backend string) []logRecord {
 	if qid == "0" {
 		qid = ""
 	}
-	out := []logRecord{{pid: pid, queryID: qid, severity: severity, msg: msg}}
+	out := []logRecord{{pid: pid, queryID: qid, severity: severity, msg: msg, backend: backend}}
 	for _, part := range [][2]string{{"DETAIL", detail}, {"CONTEXT", context}, {"STATEMENT", statement}} {
 		if part[1] != "" {
-			out = append(out, logRecord{pid: pid, queryID: qid, severity: part[0], msg: part[1]})
+			out = append(out, logRecord{pid: pid, queryID: qid, severity: part[0], msg: part[1], backend: backend})
 		}
 	}
 	return out
@@ -376,6 +394,9 @@ func splitLogRecords(log string) ([]logRecord, error) {
 		if q := logQueryIDRe.FindStringSubmatch(m[1]); q != nil && q[1] != "0" {
 			qid = q[1]
 		}
+		// Without the configured log_line_prefix, text here cannot distinguish
+		// %b (backend type) from client-controlled %a (application_name). Only
+		// a structured record's own backend_type proves a worker.
 		recs = append(recs, logRecord{pid: pid[1], queryID: qid, severity: m[2], msg: logSQLStateRe.ReplaceAllString(m[3], "")})
 	}
 	return recs, nil
@@ -480,7 +501,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 		}
 		return len(stmts) - 1
 	}
-	finish := func(pid, statement string) {
+	finish := func(pid, statement, backend string) {
 		s := state(pid)
 		f := s.failure
 		if f == nil {
@@ -492,7 +513,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 				// log_statement logged the execute before it failed.
 				stmts[i].failure = f.msg
 			} else {
-				failed := logStatement{pid: pid, queryID: f.queryID, sql: statement, failure: f.msg}
+				failed := logStatement{pid: pid, queryID: f.queryID, sql: statement, failure: f.msg, worker: backend == parallelWorkerBackend}
 				switch {
 				case s.lastBind != nil && s.lastBind.sql == statement && s.lastBind.ps.present:
 					prepared := s.lastBind.prepared
@@ -536,7 +557,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 			}
 			continue
 		case "STATEMENT":
-			finish(r.pid, strings.TrimSpace(r.msg))
+			finish(r.pid, strings.TrimSpace(r.msg), r.backend)
 			continue
 		case "HINT", "QUERY", "LOCATION":
 			continue
@@ -544,7 +565,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 		// A new primary record closes any open error group and pending DETAIL,
 		// and settles any execute left pending by the previous record: this
 		// record either claims it (ERROR, right below) or supersedes it.
-		finish(r.pid, "")
+		finish(r.pid, "", "")
 		ownExecIdx := s.openExecIdx
 		s.detailStmt, s.detailBind, s.openExecIdx = -1, nil, -1
 		switch r.severity {
@@ -582,7 +603,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 		}
 		if e := logExecuteRe.FindStringSubmatch(r.msg); e != nil {
 			prepared := namedStatement(e[2])
-			st := logStatement{pid: r.pid, queryID: r.queryID, sql: strings.TrimSpace(e[3]), prepared: &prepared}
+			st := logStatement{pid: r.pid, queryID: r.queryID, sql: strings.TrimSpace(e[3]), prepared: &prepared, worker: r.backend == parallelWorkerBackend}
 			s.durStmt = -1
 			if e[1] != "" {
 				dur, err := parseLogDuration(e[1])
@@ -608,7 +629,7 @@ func parseLogStatements(recs []logRecord) ([]logStatement, []paramSet, error) {
 		}
 	}
 	for pid := range states {
-		finish(pid, "")
+		finish(pid, "", "")
 	}
 	return stmts, all, nil
 }
@@ -971,13 +992,21 @@ func ServerTimingDuration(header, metric string) (float64, bool) {
 	return 0, false
 }
 
+// parallelWorkerBackend is csvlog/jsonlog's backend_type of a parallel worker.
+// stderr never proves it: any session can RAISE LOG a worker's or the
+// postmaster's text, and %b is indistinguishable from the client-set %a.
+const parallelWorkerBackend = "parallel worker"
+
 // dropParallelWorkerEchoes removes request candidates that are only a
 // parallel worker's own ERROR echoing its leader's statement (e.g. "could not
 // attach to dynamic shared area" when the leader is cancelled mid-startup).
-// stderr has no backend_type, so an echo is recognized by shape: a failure
-// whose backend logged nothing else in the excerpt, while another backend
-// logged the same statement inside its own session. Equal-weight candidates
-// are all kept, so a genuinely ambiguous excerpt is still refused.
+// Shape alone cannot tell such an echo from a separate request logged with
+// slow-query-only settings, so a candidate is dropped only when its own record
+// proves it came from a parallel worker (see logStatement.worker), it carries
+// no bind values of its own (a worker never logs the portal's parameters), its
+// backend logged nothing else, and a non-worker backend logged the same
+// statement. Anything less keeps every candidate, so the excerpt is refused as
+// ambiguous.
 func dropParallelWorkerEchoes(stmts []logStatement, idx []int) []int {
 	if len(idx) < 2 {
 		return idx
@@ -988,12 +1017,13 @@ func dropParallelWorkerEchoes(stmts []logStatement, idx []int) []int {
 			logged[s.pid]++
 		}
 	}
-	bare := func(i int) bool { return stmts[i].failure != "" && logged[stmts[i].pid] == 1 }
 	var out []int
 	for _, i := range idx {
-		echo := bare(i) && slices.ContainsFunc(idx, func(j int) bool {
-			return stmts[j].pid != stmts[i].pid && stmts[j].sql == stmts[i].sql && !bare(j)
-		})
+		w := stmts[i]
+		echo := w.worker && w.failure != "" && !w.ps.present && logged[w.pid] == 1 &&
+			slices.ContainsFunc(idx, func(j int) bool {
+				return !stmts[j].worker && stmts[j].sql == w.sql
+			})
 		if !echo {
 			out = append(out, i)
 		}
