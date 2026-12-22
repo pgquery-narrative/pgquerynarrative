@@ -253,7 +253,7 @@ func rewriteRationale(kinds, units []string) string {
 			strings.Join(quoteUnits(units), "/"),
 		))
 	case hasCast:
-		parts = append(parts, "unwrap a column::date / CAST(col AS date) predicate to a sargable day-range predicate so PostgreSQL can prune partitions and use indexes on the column")
+		parts = append(parts, "unwrap a column::date / CAST(col AS date) / date(col) predicate to a sargable day-range predicate so PostgreSQL can prune partitions and use indexes on the column")
 	}
 	if has("extract") {
 		parts = append(parts, "unwrap EXTRACT/date_part equality to a sargable range predicate so PostgreSQL can prune partitions and use indexes on the column")
@@ -530,11 +530,7 @@ func splitCastDateEquality(a, b *pg_query.Node) (col, constNode *pg_query.Node, 
 	if a == nil || b == nil {
 		return nil, nil, false
 	}
-	tc := a.GetTypeCast()
-	if tc == nil || !strings.EqualFold(typeNameLast(tc.TypeName), "date") {
-		return nil, nil, false
-	}
-	col = columnRefUnder(tc.Arg)
+	col = castDateColumn(a)
 	if col == nil {
 		return nil, nil, false
 	}
@@ -542,6 +538,42 @@ func splitCastDateEquality(a, b *pg_query.Node) (col, constNode *pg_query.Node, 
 		return nil, nil, false
 	}
 	return col, b, true
+}
+
+// castDateColumn returns the bare column under col::date, CAST(col AS date) or
+// date(col). PostgreSQL treats the one-argument date(col) call as the same
+// coercion as the cast (the cast is implemented by that function), so each
+// form gets the same day-range rewrite. Only the unqualified or pg_catalog
+// spelling is accepted: schema.date(col) is a user function with unknown
+// semantics.
+func castDateColumn(n *pg_query.Node) *pg_query.Node {
+	if n == nil {
+		return nil
+	}
+	if tc := n.GetTypeCast(); tc != nil {
+		if !strings.EqualFold(typeNameLast(tc.TypeName), "date") {
+			return nil
+		}
+		return columnRefUnder(tc.Arg)
+	}
+	fc := n.GetFuncCall()
+	if fc == nil || len(fc.Args) != 1 || fc.AggStar || fc.AggDistinct || fc.FuncVariadic ||
+		len(fc.AggOrder) > 0 || fc.AggFilter != nil || fc.Over != nil {
+		return nil
+	}
+	switch len(fc.Funcname) {
+	case 1:
+	case 2:
+		if schema, ok := stringNodeValue(fc.Funcname[0]); !ok || !strings.EqualFold(schema, "pg_catalog") {
+			return nil
+		}
+	default:
+		return nil
+	}
+	if name, ok := stringNodeValue(fc.Funcname[len(fc.Funcname)-1]); !ok || !strings.EqualFold(name, "date") {
+		return nil
+	}
+	return columnRefUnder(fc.Args[0])
 }
 
 func columnRefUnder(n *pg_query.Node) *pg_query.Node {

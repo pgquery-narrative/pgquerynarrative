@@ -175,14 +175,7 @@ func tryRewriteCastDateInequality(ae *pg_query.A_Expr) (*pg_query.Node, dateTrun
 }
 
 func splitCastDateColumn(n *pg_query.Node) (*pg_query.Node, bool) {
-	if n == nil {
-		return nil, false
-	}
-	tc := n.GetTypeCast()
-	if tc == nil || !strings.EqualFold(typeNameLast(tc.TypeName), "date") {
-		return nil, false
-	}
-	col := columnRefUnder(tc.Arg)
+	col := castDateColumn(n)
 	if col == nil {
 		return nil, false
 	}

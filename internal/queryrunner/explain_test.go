@@ -194,3 +194,30 @@ func TestParseExplainJSON_roundTrip(t *testing.T) {
 		t.Fatalf("plan json not valid: %v", err)
 	}
 }
+
+// EXPLAIN prints col::date as (col)::date and keeps date(col) as a call; both
+// are function-wrapped columns, while a typed literal is not.
+func TestColumnCastRegexesMatchExplainText(t *testing.T) {
+	for _, f := range []string{
+		"((created_at)::date = '2024-03-01'::date)",
+		"(date(created_at) = '2024-03-01'::date)",
+		"(date(o.created_at) >= '2024-03-01'::date)",
+		"(created_at::date = '2024-03-01'::date)",
+	} {
+		if !columnDateCastRe.MatchString(f) {
+			t.Errorf("columnDateCastRe missed %s", f)
+		}
+	}
+	for _, f := range []string{"(d = '2024-03-01'::date)", "(to_date(s, 'YYYY') = '2024-01-01'::date)", "(date_trunc('day', ts) = '2024-03-01'::date)", "(update_date = '2024-03-01'::date)"} {
+		if columnDateCastRe.MatchString(f) {
+			t.Errorf("columnDateCastRe matched %s", f)
+		}
+	}
+	if !columnTextCastRe.MatchString("((id)::text = '4242'::text)") || columnTextCastRe.MatchString("(region = 'North'::text)") {
+		t.Error("columnTextCastRe does not match EXPLAIN's (col)::text form")
+	}
+	msg, conf := planFindingMessage("Seq Scan", "w", "orders", "(date(created_at) = '2024-03-01'::date)", 100, true, map[string]interface{}{"Plan Rows": 5000.0})
+	if conf != "high" || !strings.Contains(msg, "function-wrapped") {
+		t.Errorf("date(col) seq scan not flagged as function-wrapped: %s %s", conf, msg)
+	}
+}

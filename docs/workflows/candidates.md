@@ -16,8 +16,8 @@ reports):
 |---|---|---|
 | `DATE_TRUNC('month', date) = …` | Sargable range (`date >= … AND date < …`) | `function_wrap` |
 | `EXTRACT(YEAR/MONTH FROM date) = …` | Sargable range | `function_wrap` |
-| `to_char(date, …) = …`, `date::date = …` | Sargable range | `function_wrap` |
-| `DATE_TRUNC`/`::date` `BETWEEN` or inequality | Sargable range | `function_wrap` |
+| `to_char(date, …) = …`, `date::date = …`, `date(col) = …` | Sargable range | `function_wrap` |
+| `DATE_TRUNC`/`::date`/`date(col)` `BETWEEN` or inequality | Sargable range | `function_wrap` |
 | `COALESCE(col, x) = …` | Unwrapped equivalent predicate | `coalesce_unwrap` |
 | `OR` across different columns | `UNION ALL` of indexable branches | `or_to_union` |
 | `IN`/`NOT IN (SELECT …)` | `EXISTS`/`NOT EXISTS` | `in_to_exists` / `not_in_to_exists` |

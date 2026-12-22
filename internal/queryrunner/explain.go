@@ -614,10 +614,11 @@ func bytesTrimSpace(b []byte) []byte {
 }
 
 var (
-	// columnDateCastRe matches date::date / col::date, not '2025-01-01'::date.
-	columnDateCastRe = regexp.MustCompile(`(?i)(?:^|[^'\w])[a-z_][a-z0-9_.]*::date\b`)
-	// columnTextCastRe matches col::text, not 'North'::text.
-	columnTextCastRe = regexp.MustCompile(`(?i)(?:^|[^'\w])[a-z_][a-z0-9_.]*::(?:text|varchar|character|bpchar)\b`)
+	// columnDateCastRe matches col::date, (col)::date — how EXPLAIN prints a
+	// cast of a column — and the date(col) call, not '2025-01-01'::date.
+	columnDateCastRe = regexp.MustCompile(`(?i)(?:^|[^'\w])(?:[a-z_][a-z0-9_.]*\)?::date\b|date\()`)
+	// columnTextCastRe matches col::text and (col)::text, not 'North'::text.
+	columnTextCastRe = regexp.MustCompile(`(?i)(?:^|[^'\w])[a-z_][a-z0-9_.]*\)?::(?:text|varchar|character|bpchar)\b`)
 	// typeCastRe strips PostgreSQL "::type" casts (e.g. "'North'::text") so the
 	// column regex below isn't confused by the cast suffix. Multi-word type
 	// names must be consumed whole: leaving the tail of
