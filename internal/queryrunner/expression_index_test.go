@@ -2,6 +2,7 @@ package queryrunner
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -58,6 +59,26 @@ func TestExpressionIndexKeys(t *testing.T) {
 	}
 }
 
+// Each key records its whole conjunct, unqualified: the predicate ranking
+// executes to count matching rows.
+func TestExpressionIndexKeyPredicates(t *testing.T) {
+	for filter, want := range map[string]string{
+		`(lower(c.email) = 'a@b.c'::text)`:         "lower(email) = 'a@b.c'::text",
+		`('a@b.c'::text = lower(c.email))`:         "'a@b.c'::text = lower(email)",
+		`(lower(c.email) = ANY ('{a,b}'::text[]))`: "lower(email) = ANY('{a,b}'::text[])",
+		`((c.id)::text ~~ '4242%'::text)`:          "id::text ~~ '4242%'::text",
+		`((c.payload ->> 'ref'::text) = 'ad'::text) AND ((c.payload ->> 'page'::text) = '/p/42'::text)`: "(payload ->> 'ref'::text) = 'ad'::text AND (payload ->> 'page'::text) = '/p/42'::text",
+		// Both bounds of a range are index conditions; another column's is not.
+		`(((c.ts)::date >= '2024-03-01'::date) AND ((c.ts)::date <= '2024-03-07'::date) AND (c.id > 5))`: "ts::date >= '2024-03-01'::date AND ts::date <= '2024-03-07'::date",
+	} {
+		f := PlanFinding{NodeType: "Seq Scan", Schema: "w", Relation: "t", Alias: "c", IsSeqScan: true, Category: CategorySeqScan, Filter: filter}
+		got, ok := expressionIndexFinding(f, tableCatalogStats{EstimatedRows: 200000, TotalBytes: 50 << 20}, neverNoOp)
+		if !ok || !slices.Contains(got.Evidence, "Filter="+want) {
+			t.Errorf("%s: evidence %q, want Filter=%s", filter, got.Evidence, want)
+		}
+	}
+}
+
 // A cast the planner sees through (varchar to text) is a bare column for
 // index purposes; a real conversion (bigint to text) is an expression.
 func TestExpressionIndexKeysNoOpCast(t *testing.T) {
@@ -103,13 +124,41 @@ func TestExpressionIndexFinding(t *testing.T) {
 	if len(cands) != 1 || cands[0].NeedsPredicateRewrite || !cands[0].Expression {
 		t.Fatalf("candidate: %+v", cands)
 	}
-	// A hypopg projection of an expression index is shown, never ranked.
-	sc := ScoreIndexProjection(cands[0], IndexProjection{Method: IndexProjectionHypopg, Available: true, BaselineCost: 100, ProjectedCost: 10, CostDelta: -90})
+	// The candidate carries the predicate the index serves, unqualified, for
+	// ranking to measure.
+	if c := cands[0]; c.Schema != "w" || c.Relation != "customers" || c.Predicate != "lower(email) = 'a@b.c'::text" {
+		t.Fatalf("measured predicate: %q.%q %q", c.Schema, c.Relation, c.Predicate)
+	}
+	// An unmeasured hypopg projection of an expression index is shown, not ranked.
+	proj := IndexProjection{Method: IndexProjectionHypopg, Available: true, BaselineCost: 100, ProjectedCost: 10, CostDelta: -90}
+	sc := ScoreIndexProjection(cands[0], proj)
 	if sc.Rankable || sc.CostDelta != -90 || !strings.Contains(sc.Rationale, "Not ranked") {
 		t.Fatalf("scored: %+v", sc)
 	}
 	if rec := RankingRecommendation(RankScoredCandidates([]ScoredCandidate{sc}), 0); !strings.Contains(rec, "default selectivity") {
 		t.Fatalf("recommendation: %q", rec)
+	}
+	// Measured: ranked only when no more rows match than the planner assumed.
+	for _, tc := range []struct {
+		sel  ExpressionSelectivity
+		rank bool
+		say  string
+	}{
+		{ExpressionSelectivity{AssumedRows: 1000, MatchedRows: 3}, true, "Ranked on a measured bound: 3 rows match the indexed predicate and the planner, with no statistics on the expression, assumed 1.0K"},
+		{ExpressionSelectivity{AssumedRows: 1000, MatchedRows: 1000}, true, "Ranked on a measured bound"},
+		{ExpressionSelectivity{AssumedRows: 1000, MatchedRows: 3}, true, "this projection of no saving understates the index"},
+		{ExpressionSelectivity{AssumedRows: 1000, MatchedRows: 1001}, false, "Not ranked: more than 1.0K rows match"},
+		{ExpressionSelectivity{AssumedRows: 0.4, MatchedRows: 1}, false, "Not ranked: more than 0 rows match"},
+	} {
+		c, p := cands[0], proj
+		c.Selectivity = &tc.sel
+		if strings.Contains(tc.say, "no saving") {
+			p.ProjectedCost, p.CostDelta = 100, 0
+		}
+		sc := ScoreIndexProjection(c, p)
+		if sc.Rankable != tc.rank || !strings.Contains(sc.Rationale, tc.say) {
+			t.Errorf("%+v: rankable=%v %s", tc.sel, sc.Rankable, sc.Rationale)
+		}
 	}
 
 	// Pattern keys get text_pattern_ops; a partitioned parent gets no CONCURRENTLY.

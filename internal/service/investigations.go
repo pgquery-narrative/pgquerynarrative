@@ -972,7 +972,7 @@ func (s *InvestigationsService) RankCandidates(ctx context.Context, payload *inv
 		explainedRewrites = append(explainedRewrites, explainedRewrite{sql: rewrite.SQL, planSQL: rewriteSQL, category: rewrite.Category, cost: afterMetrics.TotalCost})
 	}
 	for _, idxCand := range queryrunner.CollectIndexDDLCandidates(findings) {
-		sc := s.attributeIndexProjection(ctx, inv.ConnectionID, baseSQL, baselineMetrics.TotalCost, idxCand, explainedRewrites)
+		sc := s.attributeIndexProjection(ctx, inv.ConnectionID, baseSQL, baselineMetrics.TotalCost, idxCand, explainedRewrites, analyze)
 		if sc.Unbuildable {
 			continue
 		}
@@ -1027,10 +1027,22 @@ const indexBenefitEpsilon = 0.01
 // rewrite's exact SQL: the index is recommended together with it, never on
 // the rewrite's own savings. An index that qualifies nowhere keeps its
 // projection on the original query, which ranking treats as no improvement.
-func (s *InvestigationsService) attributeIndexProjection(ctx context.Context, connectionID, baseSQL string, baselineCost float64, idx queryrunner.ScoredCandidate, rewrites []explainedRewrite) queryrunner.ScoredCandidate {
+//
+// An expression index's projection rests on the planner's default selectivity
+// for the expression. When ranking with ANALYZE, the rows its predicate
+// matches are counted so ScoreIndexProjection can rank it on a measured bound.
+func (s *InvestigationsService) attributeIndexProjection(ctx context.Context, connectionID, baseSQL string, baselineCost float64, idx queryrunner.ScoredCandidate, rewrites []explainedRewrite, analyze bool) queryrunner.ScoredCandidate {
 	proj := s.queriesSvc.ProjectIndexCost(ctx, &connectionID, baseSQL, idx.DDL, baselineCost)
 	if proj.Method != queryrunner.IndexProjectionHypopg || !proj.Available {
 		return queryrunner.ScoreIndexProjection(idx, proj)
+	}
+	if idx.Expression && idx.Predicate != "" && analyze {
+		sel, err := s.queriesSvc.MeasureExpressionSelectivity(ctx, &connectionID, idx.Schema, idx.Relation, idx.Predicate)
+		if err == nil {
+			idx.Selectivity = &sel
+		} else {
+			idx.Rationale += " Counting the rows its predicate matches failed, so it stays unmeasured."
+		}
 	}
 	baseMarginal := proj.ProjectedCost - baselineCost
 	bestCost := math.Inf(1)

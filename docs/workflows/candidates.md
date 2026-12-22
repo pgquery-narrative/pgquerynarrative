@@ -76,9 +76,19 @@ When a scan filters on an expression over a column compared with a constant
 a plain index on the column cannot serve it, so the advice is an expression index
 on the same expression (issue `expression`; `text_pattern_ops` for a `LIKE` prefix).
 HypoPG projects it, but the planner has no statistics on an expression until the
-index exists and falls back to a default selectivity, so the projection shows the
-planner would use the index, not how much it saves: expression indexes are
-**listed, never ranked**. An expression PostgreSQL cannot index (one that is not
+index exists and falls back to a default selectivity (0.5% of rows for `=`, a third
+for a range). Ranking with `analyze` counts the rows the indexed predicate really
+matches, stopping once the planner's assumption is exceeded:
+
+- **No more rows match than assumed:** the real plan with the index costs at most
+  the projection, so it is **ranked** on that conservative bound. The rationale
+  cites both row counts.
+- **More rows match:** the projection overstates the saving, and the index is
+  **listed, not ranked**. `coalesce(status, '') = 'shipped'` is the typical case:
+  it matches a fifth of the table.
+
+Without `analyze` nothing is executed, and expression indexes are listed, not
+ranked. An expression PostgreSQL cannot index (one that is not
 `IMMUTABLE`, such as `extract(epoch FROM timestamptz_col)`) is dropped rather than
 shown with a heuristic saving.
 
